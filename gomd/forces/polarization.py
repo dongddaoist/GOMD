@@ -184,9 +184,9 @@ def solve_scf(Efield, alpha_atom, idx_i, idx_j, rx, ry, rz, tfact, three_zf_l5,
     return mu, niter
 
 
-@partial(jax.jit, static_argnames=('nat', 'max_iter', 'min_iter'))
+@partial(jax.jit, static_argnames=('nat', 'max_iter', 'min_iter', 'extra_op'))
 def solve_scf_pcg(Efield, alpha_atom, idx_i, idx_j, rx, ry, rz, tfact, three_zf_l5,
-                  mu_init, arf, tolpol, nat, max_iter, min_iter=0):
+                  mu_init, arf, tolpol, nat, max_iter, min_iter=0, extra_op=None):
     """Induced dipoles by preconditioned conjugate gradient.
 
     The SCF condition mu = alpha*(E + T.mu + arf*mu) is the linear system
@@ -205,6 +205,12 @@ def solve_scf_pcg(Efield, alpha_atom, idx_i, idx_j, rx, ry, rz, tfact, three_zf_
     Same arguments as solve_scf. mu_init=None is a cold start (mu = 0) and
     skips the product A.0. Sites with alpha = 0 keep mu = 0.
 
+    extra_op: optional linear map p -> (nat,3) subtracted from A.p, i.e. the
+    system becomes (A - S) mu = E. Constant-potential electrodes (gomd/cpm.py)
+    pass the Schur term S = C A_e^-1 C^T: the field of the electrode charges
+    that the dipoles themselves induce, eliminated exactly at every product.
+    S must be symmetric (C^T is the exact transpose of C there).
+
     Returns:
         mu (nat,3), niter (number of T.mu products), r (nat,3) the final
         residual E - A.mu (zero on non-polarizable sites). With r, the energy
@@ -219,6 +225,8 @@ def solve_scf_pcg(Efield, alpha_atom, idx_i, idx_j, rx, ry, rz, tfact, three_zf_
 
     def amul(p):
         t = town_product(p, idx_i, idx_j, rx, ry, rz, tfact, three_zf_l5, nat)
+        if extra_op is not None:
+            t = t + extra_op(jnp.where(m, p, 0.0))
         return jnp.where(m, diag[:, None] * p - t, 0.0)
 
     def jstep2(r):

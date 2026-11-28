@@ -60,6 +60,9 @@ def parse_args(argv=None):
     g.add_argument('--tolpol', type=float, default=None,
                    help='SCF tolerance on max|dmu|^2 (default: the mdrun.params value)')
     g.add_argument('--scf-max-iter', type=int, default=50)
+    g.add_argument('--continue-on-scf-cap', action='store_true',
+                   help='only warn when the SCF hits --scf-max-iter (default: stop the run, keep the '
+                        'last good restart)')
     g.add_argument('--scf-solver', choices=['jacobi', 'pcg'], default=None,
                    help='pcg (default) = preconditioned conjugate gradient (residual test, '
                         'variational energy, safe to warm-start); jacobi = the reference iteration '
@@ -75,8 +78,30 @@ def parse_args(argv=None):
                    help='omit the k-space charge-dipole polarization force, as the reference '
                         'pkg does (non-conservative)')
     g.add_argument('--reference-parity', action='store_true',
-                   help='reproduce the reference pkg: SHAKE tol 1e-6 (unless --shake-tol) and '
-                        '--reference-pol-forces')
+                   help='reproduce the reference pkg: SHAKE tol 1e-6 (unless --shake-tol), '
+                        '--reference-pol-forces and --lp-damping off')
+    g.add_argument('--lp-damping', choices=['on', 'off'], default='on',
+                   help='Thole-damp the field of lone-pair charges on the induced dipoles '
+                        '(c = a_thole / alpha of the polarizable site). The reference leaves it '
+                        'undamped, which lets a lone pair collapse onto a polarizable atom '
+                        '(md-input3: TFSI- N lone pair onto a Zn-bound O every ~4-11 ps). '
+                        'Default on; --reference-parity sets off')
+    g.add_argument('--lp-damping-a', type=float, default=2.5,
+                   help='Thole constant of --lp-damping (c = a / alpha). Default 2.5 (user choice, '
+                        '2026-11-19): damps only below ~1.2 A, E_pol +0.2 kcal/mol on md-input3; 0.2 is the dipole-dipole '
+                        'value; a larger a confines the damping to shorter range')
+    g.add_argument('--dipole-lr', choices=['auto', 'on', 'off'], default='auto',
+                   help='long-range induced dipole-dipole term (P7): APPLE&P short range + full '
+                        'dipole Ewald (k-space, self, planar). APPLE&P alone has the dipole-dipole '
+                        'interaction in real space only, which in a slab misses the depolarization '
+                        'field (doc 4.32). auto: on for polarizable electrode (slab) runs, off in '
+                        'bulk (the reference model); on in bulk needs --kspace pme. '
+                        '--reference-parity sets off')
+    g.add_argument('--dipole-beta', type=float, default=0.30,
+                   help='Ewald parameter of the dipole k-space pass, 1/A. Default 0.30 balances the '
+                        'two errors on the 1 A / order-6 grid (md-input3, P7-1): the T_erfc remainder '
+                        'beyond the 12 A cutoff (~1e-6 of the dipole field; 1e-8 at 0.35) and the '
+                        'PME error of the dipole pass (~1.5e-5 of the dipole field; 7e-5 at 0.35)')
     ap.add_argument('--out', default='md_scan.out')
     g = ap.add_argument_group('restart')
     g.add_argument('--restart-dir', default=None,
@@ -125,6 +150,51 @@ def parse_args(argv=None):
                    help='Ewald k-limits kx,ky,kz (default: mdrun.params, kz scaled with '
                         '--slab-height). On md-input3 in the 205 A slab, 8,8,35 cuts the k-space '
                         'force error from 0.035 to 0.002 kcal/mol/A (tests/kspace_convergence.py)')
+    g.add_argument('--cpm-dv', type=float, default=None,
+                   help='constant potential: Psi_upper - Psi_lower, V (needs the electrodes and '
+                        '--slab-height; with --polarizable the charges and the induced dipoles '
+                        'come from one coupled solve). The lower electrode is at '
+                        '-dV/2 and the upper at +dV/2 unless --cpm-psi-lower is given')
+    g.add_argument('--cpm-psi-lower', type=float, default=None, help='Psi_lower, V')
+    g.add_argument('--cpm-ramp', type=float, default=0.0,
+                   help='ramp the electrode potentials linearly from 0 to full over this time, ps '
+                        '(counted from step 0 of this run: leave it off when continuing a run that '
+                        'already reached the full potential). During the ramp the source does work '
+                        'on the system; the log adds W_psi = int q.dPsi and TE + W_psi (NVE) or '
+                        'H_ext + W_psi (NVT), which stays conserved')
+    g.add_argument('--cpm-rate', type=float, default=1.0,
+                   help='electrode charge relaxation rate per step, 0 < r <= 1 (the old code\'s '
+                        'scheme: q += r (q* - q)). 1 (default) solves the charges exactly every '
+                        'step. r < 1 lets them lag: the electrode potentials then deviate from Psi '
+                        '(logged as dV_el), and the log adds W_q, the work of the charge updates, '
+                        'so that TE - W_q stays conserved')
+    g.add_argument('--slab-dispersion', action='store_true',
+                   help='add the long-range dispersion (-C/r^6 beyond the cutoff) correction for '
+                        'the slab: laterally averaged, evaluated every step with its exact '
+                        'gradient (gomd/forces/slab_dispersion.py; needs --slab-height)')
+    g.add_argument('--disp-bin', type=float, default=0.05,
+                   help='z grid spacing of --slab-dispersion, A')
+    g.add_argument('--charge-every', type=int, default=10,
+                   help='write the electrode charges (totals and per layer) every N steps to '
+                        '<out>_charges.csv (0: off)')
+    g.add_argument('--poisson-every', type=int, default=10,
+                   help='accumulate the time-averaged Poisson profile every N steps (0: off); '
+                        'written to <out>_poisson.csv at the end and at each restart')
+    g.add_argument('--poisson-start', type=int, default=None,
+                   help='first step of the Poisson average (default: the end of --cpm-ramp, else 1)')
+    g.add_argument('--poisson-bin', type=float, default=0.1, help='Poisson profile bin width, A')
+    g.add_argument('--traj-every', type=int, default=0,
+                   help='write positions every N steps to <out>_traj.dcd (CHARMM/NAMD DCD, all sites, '
+                        'with a unit cell) and the topology <out>_traj.pdb (0: off)')
+    g.add_argument('--electrode-eta', type=float, default=1.979,
+                   help='Gaussian width parameter of the electrode charges, 1/A (width 1/eta)')
+    g = ap.add_argument_group('k-space')
+    g.add_argument('--kspace', choices=['auto', 'explicit', 'pme'], default='auto',
+                   help='auto: smooth PME when electrodes are set, the explicit-k sum (mdrun.params '
+                        'kmax, as the reference code) otherwise; --reference-parity forces explicit')
+    g.add_argument('--pme-spacing', type=float, default=1.0,
+                   help='PME grid spacing, A (grid sizes rounded up to 2^a 3^b 5^c)')
+    g.add_argument('--pme-order', type=int, default=6, help='PME B-spline order')
     g.add_argument('--no-planar-term', action='store_true',
                    help='slab box without the planar dipole term (3D Ewald with tinfoil '
                         'boundaries; for comparisons only)')
@@ -274,9 +344,43 @@ def main(argv=None):
     # and the k-space Q-mu force (forces/recip_shared.py)
     from gomd.forces.recip_shared import make_recip
     slab = args.slab_height is not None and not args.no_planar_term
-    recip = make_recip(D['box'], D['q'], kx, ky, kz, D['alpha'], slab=slab)
-    _emit(f"k-space: alpha {D['alpha']:g}, kmax {'/'.join(str(k) for k in D['klimit'])}, "
-          f"{recip['nk']} k-vectors; "
+    kspace = args.kspace
+    if kspace == 'auto':
+        kspace = 'pme' if (frozen is not None and not args.reference_parity) else 'explicit'
+    if args.reference_parity and kspace == 'pme':
+        raise SystemExit('--reference-parity uses the reference explicit-k sum; drop --kspace pme')
+    # P7: long-range induced dipole-dipole term (APPLE&P + full dipole Ewald)
+    dipole_lr = False
+    if args.polarizable:
+        if args.dipole_lr == 'auto':
+            dipole_lr = (frozen is not None and args.slab_height is not None
+                         and not args.reference_parity)
+        else:
+            dipole_lr = args.dipole_lr == 'on'
+        if args.reference_parity and dipole_lr:
+            raise SystemExit('--reference-parity is the APPLE&P model: drop --dipole-lr on')
+        if dipole_lr:
+            if kspace != 'pme':
+                raise SystemExit('--dipole-lr on needs --kspace pme')
+            if args.scf_solver != 'pcg':
+                raise SystemExit('--dipole-lr on needs --scf-solver pcg')
+            pd_ = D.get('pol_data') or {}
+            if float(pd_.get('arf', 0.0)) != 0.0:
+                raise SystemExit(f"--dipole-lr on with a reaction field (arf {pd_['arf']}) is not defined")
+            if frozen is not None and np.any(np.asarray(pd_['alpha_atom'])[np.asarray(frozen, bool)] > 0):
+                raise SystemExit('--dipole-lr: polarizable electrode sites are not supported (their '
+                                 'frozen-frozen pairs are not in the neighbour list)')
+    if kspace == 'pme':
+        from gomd.forces.pme import make_recip_pme
+        recip = make_recip_pme(D['box'], D['q'], D['alpha'], spacing=args.pme_spacing,
+                               order=args.pme_order, slab=slab,
+                               dipole_beta=(args.dipole_beta if dipole_lr else None))
+        kdesc = f"alpha {D['alpha']:g}, {recip['desc']}"
+    else:
+        recip = make_recip(D['box'], D['q'], kx, ky, kz, D['alpha'], slab=slab)
+        kdesc = (f"alpha {D['alpha']:g}, explicit k-vectors, kmax "
+                 f"{'/'.join(str(k) for k in D['klimit'])} ({recip['nk']} vectors)")
+    _emit(f"k-space: {kdesc}; "
           + ("2D Ewald (3D sum in the slab box + planar dipole term)" if slab else
              "3D Ewald, tinfoil boundaries"
              + (" (slab box WITHOUT the planar term)" if args.slab_height is not None else "")))
@@ -319,6 +423,7 @@ def main(argv=None):
         _emit(f"pairs inside rcut + 0.05 A: {ncut0}; per-step compacted list capacity {cut_capacity}")
 
     polarization_fn = None
+    lp_damp = False; lp_cap = None
     if args.polarizable:
         if D.get('pol_data') is None:
             raise SystemExit("--polarizable set but this system is not "
@@ -326,16 +431,62 @@ def main(argv=None):
         from gomd.forces.polarization_full import make_polarization_fn
         if args.tolpol is not None:
             D['pol_data']['tolpol'] = float(args.tolpol)
+        if args.cpm_dv is not None and args.cpm_rate < 1.0 and D['pol_data']['tolpol'] > 1e-11:
+            # damped charges jump the SCF right-hand side by C dq every step; a predicted
+            # start converged only to 1e-9 then leaves a dipole error that correlates with
+            # the motion, and TE - W_q drifts (md-input3, rate 0.3: +1.4 kcal/mol per 1,000
+            # steps at 1e-9, +0.1 +- 0.2 at 1e-12)
+            if args.tolpol is None:
+                _emit(f"damped electrode charges with induced dipoles: tolpol "
+                      f"{D['pol_data']['tolpol']:g} (mdrun.params) -> 1e-12; at 1e-9 the energy "
+                      f"drifts (TE - W_q +1.4 kcal/mol per 1,000 steps on md-input3). --tolpol "
+                      f"overrides")
+                D['pol_data']['tolpol'] = 1e-12
+            else:
+                _emit(f"# WARNING: --cpm-rate < 1 with induced dipoles at tolpol {args.tolpol:g}: the "
+                      f"energy drifts above ~1e-11 (TE - W_q +1.4 kcal/mol per 1,000 steps at 1e-9 on "
+                      f"md-input3); use --tolpol 1e-12")
+        if dipole_lr and args.tolpol is None and D['pol_data']['tolpol'] > 1e-10:
+            # P7-2/P7-3: with the long-range dipole term the forces are more sensitive to the
+            # SCF stop. NVE at 2 V on md-input3, TE slope (kcal/mol/ps) and ms/step: 1e-9 +2.4,
+            # 88; 1e-10 +0.04, 94; 1e-11 +0.04, 99; 1e-12 -0.02, 105 (APPLE&P alone at 1e-9 +0.3)
+            _emit(f"long-range dipole term: tolpol {D['pol_data']['tolpol']:g} (mdrun.params) -> 1e-10; "
+                  f"at 1e-9 the energy drifts (NVE at 2 V on md-input3: +2.4 kcal/mol/ps at 1e-9, "
+                  f"+0.04 at 1e-10). --tolpol overrides")
+            D['pol_data']['tolpol'] = 1e-10
         if args.reference_parity:
             args.reference_pol_forces = True
+            args.lp_damping = 'off'
+        lp_damp = args.lp_damping == 'on' and bool(np.any(np.asarray(D['ldummy'])))
+        lp_cap = None
+        if lp_damp:
+            from gomd.forces.polarization_full import lp_pair_capacity
+            lp_cap = lp_pair_capacity(D)
+            _emit(f"lone-pair fields on the induced dipoles: Thole-damped (c = {args.lp_damping_a:g}/alpha of the "
+                  f"polarizable site; --lp-damping off for the reference's undamped fields); "
+                  f"pair list capacity {lp_cap}")
         if D['pol_data']['tolpol'] > 1e-6:
             _emit(f"# WARNING: tolpol {D['pol_data']['tolpol']:g} is loose — the SCF stops before "
-                  f"E_pol converges (on the 8,716-site PEO/LiFSI system Jacobi at 1e-4 left E_pol "
+                  f"E_pol converges (on the 8,716-site LiFSI/F5DEE system Jacobi at 1e-4 left E_pol "
                   f"19 kcal/mol off). Use --tolpol 1e-8: with PCG + predicted start it costs about "
                   f"2.3 T.mu products per step.")
         polarization_fn = make_polarization_fn(D, kx, ky, kz, scf_max_iter=args.scf_max_iter,
                                                recip_qmu_force=not args.reference_pol_forces,
-                                               solver=args.scf_solver, recip=recip)
+                                               solver=args.scf_solver, recip=recip,
+                                               lp_damping=lp_damp, lp_damping_a=args.lp_damping_a,
+                                               dipole_lr=dipole_lr)
+        if dipole_lr:
+            npol = int(np.sum(np.asarray(D['pol_data']['alpha_atom']) > 0))
+            nex = sum(1 for (i, j) in D['excl_set'] if D['pol_data']['alpha_atom'][i] > 0
+                      and D['pol_data']['alpha_atom'][j] > 0)
+            _emit(f"induced dipole-dipole: APPLE&P short range (Thole, {float(D['rcut']):g} A) + full dipole "
+                  f"Ewald (k-space on the PME grid, beta {args.dipole_beta:g} 1/A, self"
+                  + (", planar" if slab else "") + f"; erf part removed inside the cutoff and from "
+                  f"{nex} excluded pairs); {npol} polarizable sites (--dipole-lr off: APPLE&P alone)")
+        else:
+            _emit("induced dipole-dipole: APPLE&P, real space only"
+                  + (" (# note: in a slab this misses the depolarization field, doc 4.32; "
+                     "--dipole-lr on adds it)" if args.slab_height is not None else ""))
         _emit(f"polarization: ENABLED (full induced-dipole SCF each step, "
               f"{args.scf_solver} solver, {args.scf_guess} start, "
               f"tolpol {D['pol_data']['tolpol']:g}, max {args.scf_max_iter} iterations"
@@ -348,6 +499,118 @@ def main(argv=None):
         _emit("polarization: disabled (classical force field)")
     pff_label = "polarizable" if args.polarizable else "classical"
 
+    # ---------------- constant-potential electrodes (P2) ----------------
+    cpm = None; cross_capacity = None
+    if args.cpm_dv is not None:
+        if frozen is None or args.slab_height is None or args.no_planar_term:
+            raise SystemExit('--cpm-dv needs the electrodes, --slab-height and the planar term')
+        if args.polarizable and args.scf_solver != 'pcg':
+            raise SystemExit('constant potential with induced dipoles needs --scf-solver pcg')
+        if recip.get('kind') != 'pme':
+            raise SystemExit('constant potential needs --kspace pme')
+        from gomd.cpm import make_cpm
+        psi_lo = args.cpm_psi_lower if args.cpm_psi_lower is not None else -0.5 * args.cpm_dv
+        psi_up = psi_lo + args.cpm_dv
+        ei = D['electrodes']
+        cpm = make_cpm(D, recip, ei['lower_idx'], ei['upper_idx'], psi_lo, psi_up,
+                       eta=args.electrode_eta, emit=_emit)
+        is_e = np.zeros(D['nat'], bool); is_e[cpm['eidx']] = True
+        ncross0 = int(np.sum(is_e[ii0] != is_e[jj0]))
+        cross_capacity = int(ncross0 * 1.3) + 64
+        ci = cpm['info']
+        _emit(f"constant potential: Psi lower {psi_lo:+.4f} V, upper {psi_up:+.4f} V (dV {args.cpm_dv:+.4f} V); "
+              f"{ci['n_e']} Gaussian sites, eta {ci['eta']} 1/A; electrode total charge {ci['Q']:+.4f} e; "
+              f"A: eigenvalues {ci['A_eig'][0]:.3f}..{ci['A_eig'][1]:.1f} kcal/mol/e^2, built and "
+              f"inverted in {ci['setup_s']:.0f} s; electrode-electrolyte pairs {ncross0} "
+              f"(capacity {cross_capacity}). PE below is U - Psi.q")
+    # ---- P4: voltage ramp, per-layer charges, Poisson accumulation ----
+    ramp_steps = 0; layer_id = None; layer_names = []; poisson_cfg = None
+    psi_kcal = None
+    if cpm is not None:
+        from gomd.cpm import KCAL_PER_VOLT
+        psi_kcal = (psi_lo * KCAL_PER_VOLT, psi_up * KCAL_PER_VOLT)
+        if args.cpm_ramp > 0:
+            ramp_steps = max(1, int(round(args.cpm_ramp * 1000.0 / D['dt'])))
+            _emit(f"voltage ramp: Psi = s Psi_full, s = step / {ramp_steps} up to 1 "
+                  f"({args.cpm_ramp:g} ps); the log adds W_psi = int q.dPsi")
+        # layer of every electrode site, numbered bottom to top over both electrodes
+        loc = {int(a): k for k, a in enumerate(cpm['eidx'])}
+        rows = [(r['z_final'], name, r) for name in ('lower', 'upper') for r in ei['layers'][name]]
+        rows.sort(key=lambda t: t[0])
+        layer_id = np.zeros(len(cpm['eidx']), np.int32)
+        cnt = {'lower': 0, 'upper': 0}
+        for lid, (zf, name, r) in enumerate(rows):
+            cnt[name] += 1
+            layer_names.append((f"q_{name}_{cnt[name]}", zf))
+            for a in np.asarray(r['atoms']):
+                layer_id[loc[int(a)]] = lid
+        if args.poisson_every > 0:
+            p_start = (args.poisson_start if args.poisson_start is not None
+                       else (ramp_steps if ramp_steps > 0 else 1))
+            nbin = int(np.ceil(float(D['box'][2]) / args.poisson_bin))
+            poisson_cfg = {'every': args.poisson_every, 'start': p_start,
+                           'dz': float(D['box'][2]) / nbin, 'nbin': nbin}
+            _emit(f"Poisson profile: averaged every {args.poisson_every} steps from step {p_start}, "
+                  f"{nbin} bins of {poisson_cfg['dz']:.4f} A -> "
+                  f"{os.path.splitext(args.out)[0]}_poisson.csv")
+            # density profiles on the same samples and grid (P6-0)
+            from gomd.species import molecules, describe
+            sp = molecules(D)
+            mob = sp['mol'] >= 0
+            tl = sp['type_label']
+            group_labels = sorted(set(tl[mob]))
+            gidx = {l: k for k, l in enumerate(group_labels)}
+            groups = np.array([gidx[tl[i]] if mob[i] else -1 for i in range(D['nat'])], np.int32)
+            poisson_cfg.update(groups=groups, ngroup=len(group_labels), mol=sp['mol'],
+                               nmol=sp['nmol'], mol_species=sp['mol_species'],
+                               nspecies=len(sp['species']), mass=np.asarray(D['mass']),
+                               species_names=list(sp['species']), group_labels=group_labels)
+            for wmsg in sp['warnings']:
+                _emit(f"# WARNING: {wmsg}")
+            _emit(f"density profiles (same samples): {sp['nmol']} molecules: {describe(sp)}; "
+                  f"{len(group_labels)} atom types -> {os.path.splitext(args.out)[0]}_density.csv")
+    # the run's clock: coords.inp 'Time = ... picoseconds' (a restart directory carries
+    # the time it was written at), so segments of one run line up
+    t0_ps = 0.0
+    try:
+        import re as _re
+        with open(os.path.join(input_dir_abs, 'coords.inp')) as _fh:
+            for _l in _fh:
+                _m = _re.search(r'Time\s*=\s*([-+0-9.eEdD]+)', _l)
+                if _m:
+                    t0_ps = float(_m.group(1).replace('D', 'e').replace('d', 'e')); break
+    except OSError:
+        pass
+    if cpm is not None:
+        _emit(f"run clock: starts at t = {t0_ps:.3f} ps (coords.inp)")
+        if ramp_steps > 0 and t0_ps > 0:
+            _emit(f"# note: --cpm-ramp starts again from 0 V at this run's step 0 (t = {t0_ps:.3f} ps); "
+                  f"leave it off when continuing a run that already reached full potential")
+    damped = cpm is not None and args.cpm_rate < 1.0
+    if args.cpm_rate <= 0.0 or args.cpm_rate > 1.0:
+        raise SystemExit('--cpm-rate must be in (0, 1]')
+    if damped:
+        _emit(f"damped electrode charges: q += {args.cpm_rate:g} (q* - q) each step (exact solve at "
+              f"step 0); the electrode potentials lag Psi. The log adds dV_el (actual potential "
+              f"difference, V) and W_q (work of the charge updates)"
+              + ("; dipoles solved at the fixed charges each step" if args.polarizable else ""))
+    slab_disp = None
+    if args.slab_dispersion:
+        if args.slab_height is None:
+            raise SystemExit('--slab-dispersion needs the slab box (--slab-height)')
+        from gomd.forces.slab_dispersion import make_slab_dispersion
+        slab_disp = make_slab_dispersion(D, dz=args.disp_bin)
+        _emit(slab_disp['desc'])
+    pol_parts = None
+    if cpm is not None and args.polarizable:
+        from gomd.forces.polarization_full import make_polarization_parts
+        pol_parts = make_polarization_parts(D, kx, ky, kz, scf_max_iter=args.scf_max_iter,
+                                            recip_qmu_force=not args.reference_pol_forces,
+                                            solver="pcg", recip=recip, lp_damping=lp_damp,
+                                            lp_damping_a=args.lp_damping_a, dipole_lr=dipole_lr)
+        _emit("constant potential + polarization: electrode charges and induced dipoles from one "
+              "coupled solve (PCG on the dipoles with the electrode response eliminated exactly)")
+
     parts = make_md_step(
         Dj, kx, ky, kz, ewself, excl_flat, capacity,
         args.rebuild_every, rlist2, polarization_fn=polarization_fn,
@@ -355,7 +618,10 @@ def main(argv=None):
         nhc_params=nhc_params, natreal=E['natreal'], shake_max_iter=args.shake_max_iter,
         skin=args.skin,
         drift_rebuild=(not args.no_drift_rebuild) and args.propagate == 'pff',
-        cut_capacity=cut_capacity, recip=recip, frozen=frozen)
+        cut_capacity=cut_capacity, recip=recip, frozen=frozen,
+        cpm=cpm, cross_capacity=cross_capacity, pol_parts=pol_parts,
+        cpm_ramp_steps=ramp_steps, cpm_layer_id=layer_id, cpm_nlayer=len(layer_names),
+        poisson=poisson_cfg, cpm_rate=args.cpm_rate, slab_disp=slab_disp)
     force_fn = parts['force_fn']
     if args.propagate == 'pff':
         rules = ([f"every {args.rebuild_every} steps"] if args.rebuild_every > 0 else []) + \
@@ -426,7 +692,8 @@ def main(argv=None):
         raise SystemExit(f"initial neighbor list overflows: {int(cnt0)} pairs > capacity "
                          f"{capacity}; raise --nb-capacity")
     if args.propagate == 'pff':
-        x0, pe0, f0, comps0, mu0 = force_fn(x0, idx_i0, idx_j0)
+        x0, pe0, f0, comps0, mu0 = force_fn(x0, idx_i0, idx_j0, None,
+                                            0.0 if ramp_steps > 0 else None)
         f0.block_until_ready()
         if cut_capacity and int(comps0['ncut']) > cut_capacity:
             raise SystemExit(f"initial pairs inside rcut ({int(comps0['ncut'])}) exceed the "
@@ -434,6 +701,15 @@ def main(argv=None):
         _emit(f"Initial {pff_label} PE: {float(pe0):.4f} kcal/mol"
               + (f"  (SCF: {int(comps0['scf_it'])} T.mu products, E_pol "
                  f"{float(comps0['epol']):.4f})" if args.polarizable else ""))
+        if cpm is not None:
+            if int(comps0['ncross']) > cross_capacity:
+                raise SystemExit(f"initial electrode-electrolyte pairs ({int(comps0['ncross'])}) exceed "
+                                 f"the capacity {cross_capacity}")
+            _emit(f"Initial electrode charges: lower {float(comps0['qlow']):+.6f} e, upper "
+                  f"{float(comps0['qup']):+.6f} e"
+                  + (" (ramp: potentials at 0 at step 0)" if ramp_steps > 0 else ""))
+        if slab_disp is not None:
+            _emit(f"Initial slab dispersion correction: {float(comps0['edisp']):.4f} kcal/mol (in PE)")
     else:
         x0 = jax.jit(parts['place_dummies'])(x0)
         e0, f0n = provider(np.asarray(x0))
@@ -464,14 +740,104 @@ def main(argv=None):
                           D['box'], nhc=nhc_state, time_add_ps=nsteps_done * D['dt'] / 1000.0,
                           klimit=D['klimit'])
     scf_hdr = f" {'scf_it':>7}" if show_scf else ""
+    if cpm is not None:
+        scf_hdr += f" {'Q_lower':>10} {'Q_upper':>10}"
+        if ramp_steps > 0:
+            scf_hdr += f" {'dV':>8} {'W_psi':>12}"
+        if damped:
+            scf_hdr += f" {'dV_el':>8} {'W_q':>12}"
+        if ramp_steps > 0 or damped:
+            cons_lab = (('H_ext' if nvt else 'TE') + ('+W_psi' if ramp_steps > 0 else '')
+                        + ('-W_q' if damped else ''))
+            scf_hdr += f" {cons_lab:>16}"
     if nvt:
         _emit(f"{'step':>6} {'PE':>14} {'KE':>12} {'TE':>14} {'T':>9} {'H_ext':>14}{scf_hdr} {'ms/step':>10}")
     else:
         _emit(f"{'step':>6} {'PE':>14} {'KE':>12} {'TE':>14}{scf_hdr} {'ms/step':>10}")
 
-    def row(step, pe, ke, hext, ms, scf=float('nan')):
+    # ---- electrode charge file and the source's work during a ramp (P4) ----
+    chg_f = None
+    ramp_state = None
+    if cpm is not None and args.propagate == 'pff':
+        # the work integral starts at step 0: s and Psi_full . q of the initial force call
+        ramp_state = {'s': float(comps0['psi_scale']),
+                      'pq': psi_kcal[0] * float(comps0['qlow']) + psi_kcal[1] * float(comps0['qup']),
+                      'W': 0.0}
+        damp_state = {'W': 0.0, 'dv_el': float(comps0['dv_el']) if damped else 0.0,
+                      'dv_sum': 0.0, 'n': 0, 'rms_max': 0.0}
+        if args.charge_every > 0:
+            chg_path = os.path.splitext(args.out)[0] + '_charges.csv'
+            chg_f = open(chg_path, 'w')
+            chg_f.write("# electrode charges, e. Layers numbered bottom to top within each electrode; "
+                        "z (A): " + ", ".join(f"{n} {z:.3f}" for n, z in layer_names)
+                        + f". step counts from this run's start; time_ps is the run clock "
+                          f"(starts at {t0_ps:.3f} ps). Electrode area {float(D['box'][0] * D['box'][1]):.4f} A^2\n")
+            chg_f.write("step,time_ps,dV_V,Q_lower,Q_upper," + ",".join(n for n, _ in layer_names)
+                        + (",dV_el_V,phi_rms_V" if damped else "") + "\n")
+            dt_ps = D['dt'] / 1000.0
+
+            def chg_rows(steps, s, ql, qu, qlay, dve=None, prms=None):
+                for k in range(len(steps)):
+                    chg_f.write(f"{steps[k]},{t0_ps + steps[k] * dt_ps:.6f},{s[k] * args.cpm_dv:.6f},"
+                                f"{ql[k]:.8f},{qu[k]:.8f}," + ",".join(f"{v:.8f}" for v in qlay[k])
+                                + (f",{dve[k]:.6f},{prms[k]:.3e}" if dve is not None else "") + "\n")
+            chg_rows([0], [float(comps0['psi_scale'])], [float(comps0['qlow'])], [float(comps0['qup'])],
+                     [np.asarray(comps0['qlayer'])],
+                     *(([float(comps0['dv_el'])], [float(comps0['phi_rms'])]) if damped else ()))
+            _emit(f"electrode charges every {args.charge_every} steps -> {chg_path}")
+
+    def ramp_work(s, ql, qu):
+        """Add the source's work W_psi = int (Psi_full . q) ds over one chunk (trapezoid
+        rule between consecutive steps); returns W_psi at the chunk's last step."""
+        pq = psi_kcal[0] * np.asarray(ql) + psi_kcal[1] * np.asarray(qu)     # Psi_full . q
+        s = np.asarray(s)
+        s_prev = np.concatenate([[ramp_state['s']], s[:-1]])
+        pq_prev = np.concatenate([[ramp_state['pq']], pq[:-1]])
+        ramp_state['W'] += float(np.sum((s - s_prev) * 0.5 * (pq + pq_prev)))
+        ramp_state['s'] = float(s[-1]); ramp_state['pq'] = float(pq[-1])
+        return ramp_state['W']
+
+    def write_poisson(pois, steps_done):
+        """Time-averaged profiles from the scan accumulators: raw sums to
+        <out>_profiles.npz (for merging segments), <out>_poisson.csv and
+        <out>_density.csv. Returns profiles_io.write_profiles' dict."""
+        from gomd.profiles_io import save_sums, write_profiles
+        pre = os.path.splitext(args.out)[0]
+        n_s = int(jax.device_get(pois['n']))
+        p_first = max(int(poisson_cfg['start']), 1)
+        p_first = ((p_first + poisson_cfg['every'] - 1) // poisson_cfg['every']) * poisson_cfg['every']
+        meta = {'dz': poisson_cfg['dz'], 'nbin': poisson_cfg['nbin'],
+                'area': float(D['box'][0] * D['box'][1]), 'eta': args.electrode_eta,
+                'ze': np.asarray(Dj['x'])[cpm['eidx']][:, 2], 'polarizable': bool(args.polarizable),
+                'dv': args.cpm_dv, 'every': poisson_cfg['every'], 'dt_fs': D['dt'],
+                't_first': t0_ps + p_first * D['dt'] / 1000.0,
+                't_last': t0_ps + steps_done * D['dt'] / 1000.0,
+                'lower_layers_z': [r['z_final'] for r in ei['layers']['lower']],
+                'upper_layers_z': [r['z_final'] for r in ei['layers']['upper']],
+                'species': poisson_cfg.get('species_names', []),
+                'group_labels': poisson_cfg.get('group_labels', [])}
+        save_sums(pre + '_profiles.npz', pois, meta)
+        if n_s == 0:
+            return {'samples': 0}
+        sums = {k: np.asarray(v, float) for k, v in jax.device_get(pois).items()}
+        return write_profiles(pre, sums, meta)
+
+    def row(step, pe, ke, hext, ms, scf=float('nan'), qe=None, ramp=None, damp=None):
         te = pe + ke
         s = f" {scf:>7.2f}" if show_scf else ""
+        if qe is not None:
+            s += f" {qe[0]:>+10.5f} {qe[1]:>+10.5f}"
+        W = 0.0
+        if ramp is not None:
+            sc, W_psi = ramp
+            s += f" {sc * args.cpm_dv:>+8.4f} {W_psi:>12.4f}"
+            W += W_psi
+        if damp is not None:
+            dv_el, W_q = damp
+            s += f" {dv_el:>+8.4f} {W_q:>12.4f}"
+            W -= W_q
+        if ramp is not None or damp is not None:
+            s += f" {((hext if nvt else te) + W):>16.4f}"
         if nvt:
             T = nhc_mod.temperature(ke, E['ndof'])
             return f"{step:>6} {pe:>14.4f} {ke:>12.4f} {te:>14.4f} {T:>9.2f} {hext:>14.4f}{s} {ms:>10.1f}"
@@ -490,7 +856,31 @@ def main(argv=None):
         chunk = args.print_every
         if args.compare_every:
             chunk = math.gcd(args.print_every, args.compare_every)
-        carry0 = parts['init_carry'](S0, x_built, idx_i0, idx_j0, cnt0, mu, pe0, f0)
+        traj = None
+        if args.traj_every > 0:
+            # frames at chunk ends: steps traj_every, 2 traj_every, ... of this run (no
+            # step-0 frame, so the segments of a run join without duplicates)
+            chunk = math.gcd(chunk, args.traj_every)
+            from gomd.io.trajectory import DCDWriter, write_pdb
+            from gomd.species import molecules, RESNAMES
+            sp_t = molecules(D)
+            pre = os.path.splitext(args.out)[0]
+            spn = [RESNAMES.get(s, s[:4]) for s in sp_t['species']]
+            resn = np.array(['GRA' if m < 0 else spn[sp_t['mol_species'][m]] for m in sp_t['mol']])
+            resid = np.where(sp_t['mol'] >= 0, sp_t['mol'] + 1, 0)
+            names = [str(l).replace(' ', '')[:4] for l in sp_t['type_label']]
+            elems = ['' if e == 'Lp' else e for e in sp_t['element']]
+            write_pdb(pre + '_traj.pdb', np.asarray(x0), D['box'], names, resn, resid, elems,
+                      title=f"GOMD topology for {pre}_traj.dcd ({D['nat']} sites; resname GRA = "
+                            f"electrode, resid = molecule; lone pairs have no element)")
+            step0 = int(round(t0_ps * 1000.0 / D['dt']))
+            traj = DCDWriter(pre + '_traj.dcd', D['nat'], D['dt'], args.traj_every,
+                             istart=step0 + args.traj_every, title=f"GOMD {pre}")
+            _emit(f"trajectory: every {args.traj_every} steps -> {pre}_traj.dcd (+ {pre}_traj.pdb); "
+                  f"{D['nat']} sites, {D['nat'] * 12 / 1e6:.2f} MB per frame")
+        carry0 = parts['init_carry'](S0, x_built, idx_i0, idx_j0, cnt0, mu, pe0, f0,
+                                     q_e=comps0['q_e'] if damped else None,
+                                     phi_ext=comps0['phi_ext'] if damped else None)
         # warm-compile one chunk (excluded from timing); result discarded
         c_w, _ = run(carry0, nsteps=min(chunk, args.steps))
         c_w['S']['x'].block_until_ready(); del c_w
@@ -512,9 +902,29 @@ def main(argv=None):
                 scf_sum += float(it.sum()); scf_n += n; scf_tot += float(it.sum())
                 if not scf_capped and int(it.max()) >= args.scf_max_iter:
                     scf_capped = True
-                    _emit(f"# WARNING: the SCF hit --scf-max-iter {args.scf_max_iter} before "
-                          f"tolpol (first seen by step {done}); E_pol and the forces are unconverged")
+                    k_cap = int(np.argmax(it >= args.scf_max_iter))
+                    if args.continue_on_scf_cap:
+                        _emit(f"# WARNING: the SCF hit --scf-max-iter {args.scf_max_iter} before "
+                              f"tolpol (first seen by step {done}); E_pol and the forces are unconverged")
+                    else:
+                        _emit(f"# ERROR: the SCF hit --scf-max-iter {args.scf_max_iter} before tolpol at "
+                              f"step {done - n + 1 + k_cap}: the dipoles did not converge (a polarization "
+                              f"catastrophe or a collapsing contact). The run is stopped and no restart is "
+                              f"written over the last good one (--continue-on-scf-cap to go on)")
+                        exit_code = 2
+                        nb_last = jax.device_get(carry['nb'])
+                        break
             nb = jax.device_get(carry['nb'])
+            # a site that moves more than the skin before a rebuild has blown up (no atom
+            # moves 0.5 A per step at any sane temperature); stop before the state is saved
+            if float(nb['disp2_peak']) > args.skin ** 2:
+                _emit(f"# ERROR: in steps {done - n + 1}-{done} a site moved "
+                      f"{math.sqrt(float(nb['disp2_peak'])):.2f} A between neighbor-list builds (more "
+                      f"than the {args.skin:g} A skin): the dynamics blew up. The run is stopped and no "
+                      f"restart is written over the last good one")
+                exit_code = 2
+                nb_last = nb
+                break
             if cut_capacity:
                 nc = int(np.max(np.asarray(hist['ncut'])))
                 ncut_max = max(ncut_max, nc)
@@ -526,6 +936,39 @@ def main(argv=None):
                     exit_code = 2
                     nb_last = nb
                     break
+            if lp_cap is not None and 'nlp' in hist:
+                nl = int(np.max(np.asarray(hist['nlp'])))
+                if nl > lp_cap:
+                    _emit(f"# ERROR: the lone-pair damping pair list overflowed in steps {done - n + 1}-"
+                          f"{done}: {nl} pairs > capacity {lp_cap}; the run is stopped")
+                    exit_code = 2
+                    nb_last = nb
+                    break
+            if cpm is not None:
+                nx = int(np.max(np.asarray(hist['ncross'])))
+                if nx > cross_capacity:
+                    _emit(f"# ERROR: electrode-electrolyte pairs overflowed in steps {done - n + 1}-"
+                          f"{done}: {nx} > capacity {cross_capacity}; the run is stopped")
+                    exit_code = 2
+                    nb_last = nb
+                    break
+                h_s = np.asarray(hist['psi_scale']); h_ql = np.asarray(hist['qlow'])
+                h_qu = np.asarray(hist['qup'])
+                ramp_work(h_s, h_ql, h_qu)
+                if damped:
+                    h_dve = np.asarray(hist['dv_el']); h_prms = np.asarray(hist['phi_rms'])
+                    damp_state['W'] += float(np.sum(np.asarray(hist['dWq'])))
+                    damp_state['dv_el'] = float(h_dve[-1])
+                    full = np.arange(done - n + 1, done + 1) >= ramp_steps    # after the ramp
+                    damp_state['dv_sum'] += float(h_dve[full].sum()); damp_state['n'] += int(full.sum())
+                    damp_state['rms_max'] = max(damp_state['rms_max'], float(h_prms.max()))
+                if chg_f is not None:
+                    st = np.arange(done - n + 1, done + 1)
+                    sel = np.flatnonzero(st % args.charge_every == 0)
+                    if sel.size:
+                        chg_rows(st[sel], h_s[sel], h_ql[sel], h_qu[sel], np.asarray(hist['qlayer'])[sel],
+                                 *((h_dve[sel], h_prms[sel]) if damped else ()))
+                        chg_f.flush()
             if int(nb['overflow']) > 0:
                 _emit(f"# ERROR: neighbor list overflow in steps {done - n + 1}-{done}: "
                       f"{int(nb['count_max'])} pairs > capacity {capacity}. Pairs were dropped from "
@@ -543,12 +986,20 @@ def main(argv=None):
             if (restart_dir and args.restart_every and done < args.steps
                     and done // args.restart_every > (done - n) // args.restart_every):
                 save_restart(carry['S'], done)
+                if poisson_cfg is not None:
+                    write_poisson(carry['pois'], done)
+            if traj is not None and done % args.traj_every == 0:
+                traj.write(np.asarray(carry['S']['x']), D['box'])
             if args.compare_every and (done % args.compare_every == 0 or done == args.steps):
                 compare(done, carry['S']['x'], carry['pe'], carry['fphys'])
             if done % args.print_every == 0 or done == args.steps:
                 _emit(row(done, float(hist['pe'][-1]), float(hist['ke'][-1]),
                           float(hist['hext'][-1]), t_md_since / steps_since * 1000,
-                          scf_sum / max(scf_n, 1)))
+                          scf_sum / max(scf_n, 1),
+                          qe=((float(hist['qlow'][-1]), float(hist['qup'][-1]))
+                              if cpm is not None else None),
+                          ramp=((ramp_state['s'], ramp_state['W']) if ramp_steps > 0 else None),
+                          damp=((damp_state['dv_el'], damp_state['W']) if damped else None)))
                 d_extra = int(nb['nextra']) - int(nb_printed['nextra'])
                 if d_extra > 0:
                     _emit(f"# nb: {int(nb['nbuild']) - int(nb_printed['nbuild'])} rebuilds since the "
@@ -606,6 +1057,33 @@ def main(argv=None):
             _emit("restart: not written (the final state is not valid)")
     if nb_summary:
         _emit(nb_summary)
+    if chg_f is not None:
+        chg_f.close()
+    if args.propagate == 'pff' and traj is not None:
+        _emit(f"# trajectory: {traj.nframes} frames -> {traj.path}")
+        traj.close()
+    if poisson_cfg is not None and args.propagate == 'pff':
+        res = write_poisson(carry['pois'], done)
+        ns = res['samples']
+        if ns:
+            drop = res['drop_cell']
+            _emit(f"# Poisson profile ({ns} samples) -> {os.path.splitext(args.out)[0]}_poisson.csv: "
+                  f"drop between the electrode interiors {drop:+.4f} V (applied {args.cpm_dv:+.4f} V, "
+                  f"{(drop / args.cpm_dv - 1) * 100 if args.cpm_dv else float('nan'):+.2f} %); against "
+                  f"the bulk: lower electrode {res['drop_lower']:+.4f} V, upper {res['drop_upper']:+.4f} V. "
+                  f"Densities -> {os.path.splitext(args.out)[0]}_density.csv, raw sums -> _profiles.npz")
+        else:
+            _emit("# Poisson profile: no samples (the run ended before --poisson-start)")
+    if damped and ramp_state is not None and damp_state['n']:
+        _emit(f"# damped charges (rate {args.cpm_rate:g}): mean electrode potential difference "
+              f"{damp_state['dv_sum'] / damp_state['n']:+.4f} V over {damp_state['n']} steps"
+              + (" after the ramp" if ramp_steps > 0 else "")
+              + f" (applied {args.cpm_dv:+.4f} V), max rms spread of the site potentials "
+              f"{damp_state['rms_max'] * 1000:.2f} mV; "
+              f"work of the charge updates W_q {damp_state['W']:+.4f} kcal/mol")
+    if ramp_steps > 0 and ramp_state is not None:
+        _emit(f"# voltage ramp: s = {ramp_state['s']:.4f} at the end; source work W_psi "
+              f"{ramp_state['W']:+.4f} kcal/mol")
     if frozen is not None and args.propagate == 'pff':
         xe = np.asarray(carry['S']['x'])[frozen]; x0e = np.asarray(Dj['x'])[frozen]
         dxe = xe - x0e

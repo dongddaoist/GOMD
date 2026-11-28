@@ -218,6 +218,18 @@ def main(argv=None):
     report("shared k-space pass = separate passes", max(d.values()) < 1e-10,
            ', '.join(f"{k} {v:.1e}" for k, v in d.items()))
 
+    # ---- 8b. smooth PME vs a converged explicit-k sum (2026-11-18) ----
+    from gomd.forces.pme import make_recip_pme
+    kc = [J(a) for a in build_kvectors(D['box'], 14, 14, 14)]          # exp(-k^2/4a^2) ~ 6e-8 at the cut
+    Rc = make_recip(D['box'], D['q'], *kc, D['alpha'])
+    Pm = make_recip_pme(D['box'], D['q'], D['alpha'], spacing=1.0, order=8)
+    rc_, rp_ = Rc['tables'](x), Pm['tables'](x)
+    d = {'energy': abs(float(Pm['energy'](rp_)) - float(Rc['energy'](rc_))) / abs(float(Rc['energy'](rc_))),
+         'force': relm(Pm['force'](rp_), Rc['force'](rc_)), 'field': relm(rp_['field'], rc_['field']),
+         'Q-mu force': relm(Pm['qmu_grad'](rp_, mu_t), Rc['qmu_grad'](rc_, mu_t))}
+    report(f"smooth PME ({Pm['desc']}) = explicit-k 14/14/14", max(d.values()) < 1e-5,
+           ', '.join(f"{k} {v:.1e}" for k, v in d.items()))
+
     # ---- 6. SCF solvers: PCG vs Jacobi ----
     if not args.skip_pol and D.get('pol_data') is not None:
         from gomd.forces.polarization_full import make_polarization_parts

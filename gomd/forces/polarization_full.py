@@ -40,9 +40,102 @@ from .recip_shared import make_recip
 SOLVERS = ('jacobi', 'pcg')
 
 
+A_THOLE = 0.20          # the reference's a_thole (params.h)
+LP_DAMP_RANGE = 6.0     # A: exp(-c r^3) < 1e-11 beyond this for every alpha <= 1.7 A^3
+
+
+def lp_pair_capacity(D):
+    """Slots for the compacted (lone pair, polarizable site) pair list of
+    lp_damping: the pairs within rcut + 1 A at the start configuration, padded
+    by 30 % + 4096. The step reports the count ('nlp'); more than this means
+    pairs were dropped, and the driver stops."""
+    from scipy.spatial import cKDTree
+    pol = np.asarray(D['pol_data']['alpha_atom'], float) > 0
+    is_lp = np.asarray(D['ldummy'], bool) & (np.abs(np.asarray(D['q'], float)) > 0)
+    box = np.asarray(D['box'], float)
+    x0 = np.mod(np.asarray(D['x'], float), box)
+    tree = cKDTree(x0, boxsize=box)
+    nb = tree.query_ball_point(x0[np.flatnonzero(is_lp)], float(D['rcut']) + 1.0)
+    n0 = int(sum(int(pol[np.asarray(l, int)].sum()) for l in nb))
+    return int(1.3 * n0) + 4096
+
+
+def _erf_kernels(r, beta):
+    """The erf parts B_l,erf = B_l,bare - B_l,erfc(beta) of the dipole kernels
+    (l = 1, 2, 3; forces/ewald2d_ref.dipole_B), in the cancellation-safe form
+        B1 r^3 = erf - (2 b r / sqrt pi) e,
+        B2 r^5 = 3 erf - (2 b r / sqrt pi)(3 + 2 b^2 r^2) e,
+        B3 r^7 = 15 erf - (2 b r / sqrt pi)(15 + 10 b^2 r^2 + 4 b^4 r^4) e,
+    e = exp(-b^2 r^2). Field of mu_j at i: B2 (mu_j.d) d - B1 mu_j."""
+    br = beta * r
+    er = jax.scipy.special.erf(br)
+    g = (2.0 / np.sqrt(np.pi)) * br * jnp.exp(-br * br)
+    b2r2 = br * br
+    r2 = r * r
+    r3 = r2 * r
+    B1 = (er - g) / r3
+    B2 = (3.0 * er - g * (3.0 + 2.0 * b2r2)) / (r3 * r2)
+    B3 = (15.0 * er - g * (15.0 + 10.0 * b2r2 + 4.0 * b2r2 * b2r2)) / (r3 * r2 * r2)
+    return B1, B2, B3
+
+
+def _pair_field(mu, i, j, d, B1, B2, nat):
+    """Field (nat,3) of the pairs (i, j), kernel B1/B2, both directions
+    (the tensor is even in d)."""
+    mjd = jnp.sum(mu[j] * d, axis=1); mid = jnp.sum(mu[i] * d, axis=1)
+    ei = (B2 * mjd)[:, None] * d - B1[:, None] * mu[j]
+    ej = (B2 * mid)[:, None] * d - B1[:, None] * mu[i]
+    return jnp.zeros((nat, 3), mu.dtype).at[i].add(ei, mode='drop').at[j].add(ej, mode='drop')
+
+
+def _pair_force(mu, i, j, d, B2, B3, nat):
+    """Forces (nat,3) of the pair energies u_ij = B1 mu_i.mu_j - B2 (mu_i.d)(mu_j.d)
+    with d = x_i - x_j: f_i = B2 [(mu_i.mu_j) d + mu_i (mu_j.d) + mu_j (mu_i.d)]
+    - B3 (mu_i.d)(mu_j.d) d, f_j = -f_i."""
+    mi, mj = mu[i], mu[j]
+    mid = jnp.sum(mi * d, axis=1); mjd = jnp.sum(mj * d, axis=1); mm = jnp.sum(mi * mj, axis=1)
+    f = ((B2 * mm - B3 * mid * mjd)[:, None] * d + (B2 * mjd)[:, None] * mi
+         + (B2 * mid)[:, None] * mj)
+    return jnp.zeros((nat, 3), mu.dtype).at[i].add(f, mode='drop').at[j].add(-f, mode='drop')
+
+
 def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
-                            recip_qmu_force=True, solver='jacobi', recip=None):
+                            recip_qmu_force=True, solver='jacobi', recip=None,
+                            lp_damping=False, lp_damping_a=A_THOLE, dipole_lr=False):
     """The polarizable term as separate (un-jit'd) stages; see the module doc.
+
+    dipole_lr (P7, 2026-11-24): add the long-range dipole-dipole term of the
+        full-Ewald model, keeping the APPLE&P short range (doc 4.33):
+            T_LR = T_kspace(beta) + T_self + T_planar - sum_(pairs r < rc) tau(r) T_erf,
+        beta = recip['dipole_beta'] (the PME pass must be built with it).
+        tau T_erf comes off the listed pairs inside rc (folded into the per-pair
+        factors of `geometry`, so the PCG product costs nothing more there);
+        tau is APPLE&P's dipole-dipole taper, so across rtaper..ro the total
+        goes over smoothly from APPLE&P's T to T_erf (with an unweighted
+        subtraction it would fall to 0 at rc and jump). The full T_erf comes
+        off the polarizable pairs the neighbour list excludes (D's excl_set,
+        which APPLE&P leaves out; all well inside rtaper). The k-space, self and planar
+        (slab) parts act on the polarizable sites through one restricted PME
+        pass per product, composed with any caller's extra_op (the CPM Schur
+        term). The force is the exact gradient of -1/2 mu.T_LR.mu at fixed mu:
+        closed form on the pairs, jax.grad through the stencils for k-space.
+        Needs the pcg solver, the PME k-space and arf = 0.
+
+    lp_damping (P6, 2026-11-19): Thole-damp the field of lone-pair charges on
+        the induced dipoles. In the reference (and the Fortran) a pair with a
+        non-polarizable site gets c1 = 1e6, i.e. no damping, and lone-pair
+        sites have no repulsion, so a lone pair can fall onto a polarizable
+        atom: the charge-induced-dipole attraction has no floor (md-input3: a
+        TFSI- nitrogen lone pair collapsing onto its own Zn-bound sulfonyl O,
+        every ~4-11 ps). With lp_damping the field at polarizable site i from
+        lone-pair charge q_j becomes q_j r_ij lambda3 / r^3, lambda3 = 1 -
+        exp(-c r^3), c = lp_damping_a / alpha_i (default a_thole = 0.2: the dipole-dipole damping with the
+        polarizable partner's alpha on both sides). Implemented as the
+        short-ranged correction -bare field * exp(-c r^3) on the listed pairs
+        (weight 1) and the 1-4 pairs (weight -redQ, as their field is scaled),
+        over pairs within LP_DAMP_RANGE; the force is jax.grad of
+        mu . correction, so it stays the exact gradient. Default False: the
+        reference force field.
 
     scf_min_iter: minimum SCF iterations (floor). 0 suits cold starts.
     recip_qmu_force: include the reciprocal-space charge-dipole force
@@ -106,6 +199,26 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
         recip = make_recip(D['box'], D['q'], kx, ky, kz, alpha)
     tables = recip['tables']
 
+    # ---------------- 0. long-range dipole-dipole setup (dipole_lr, P7) ----------------
+    if dipole_lr:
+        if solver != 'pcg':
+            raise ValueError("dipole_lr needs the pcg solver")
+        if recip.get('kind') != 'pme' or 'potential_grid_dip' not in recip:
+            raise ValueError("dipole_lr needs the PME pass built with dipole_beta")
+        if arf != 0.0:
+            raise ValueError(f"dipole_lr with a reaction field (arf = {arf}) is not defined")
+        beta_d = float(recip['dipole_beta'])
+        pol_np = np.asarray(pd['alpha_atom'], float) > 0
+        pol_idx = jnp.asarray(np.flatnonzero(pol_np).astype(np.int32))
+        c_self = 4.0 * beta_d ** 3 / (3.0 * np.sqrt(np.pi))
+        elfact_d = float(recip['elfact']); slab_d = bool(recip['slab'])
+        ex = np.array(sorted((i, j) for (i, j) in D['excl_set'] if pol_np[i] and pol_np[j]),
+                      dtype=np.int32).reshape(-1, 2)
+        lx_i = jnp.asarray(ex[:, 0]); lx_j = jnp.asarray(ex[:, 1])
+        n_lr_excl = int(len(ex))
+    else:
+        n_lr_excl = 0
+
     # ---------------- 1. charge field (pairs passed as arguments) ----------------
     def field_real(x, idx_i, idx_j):
         return _field_pairs_tab(x, q, idx_i, idx_j, box, el, alpha, rcut2,
@@ -124,6 +237,62 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
     def field_corr14(x):
         return _field_correction(x, q, l14_i, l14_j, box, el, alpha, redQ, False, nat)
 
+    # ---------------- 1b. lone-pair field damping (lp_damping) ----------------
+    if lp_damping:
+        ld = np.asarray(D['ldummy'], bool)
+        a_np = np.asarray(pd['alpha_atom'], float)
+        is_lp_np = ld & (np.abs(np.asarray(D['q'], float)) > 0)
+        pol_np = a_np > 0
+        is_lp = jnp.asarray(is_lp_np); polm = jnp.asarray(pol_np)
+        c_site = jnp.asarray(np.where(pol_np, float(lp_damping_a) / np.where(pol_np, a_np, 1.0), 0.0))
+        rlp2 = LP_DAMP_RANGE ** 2
+        lp_capacity = lp_pair_capacity(D)
+        l14_lp = np.flatnonzero((is_lp_np[np.asarray(pd['l14_i'])] & pol_np[np.asarray(pd['l14_j'])])
+                                | (is_lp_np[np.asarray(pd['l14_j'])] & pol_np[np.asarray(pd['l14_i'])]))
+        l14a = jnp.asarray(np.asarray(pd['l14_i'])[l14_lp]); l14b = jnp.asarray(np.asarray(pd['l14_j'])[l14_lp])
+    else:
+        lp_capacity = 0
+
+    def lp_pairs(idx_i, idx_j):
+        """Listed pairs joining a lone pair and a polarizable site, compacted into
+        lp_capacity slots (unused: index nat). Returns (a, b, count)."""
+        m = (is_lp[idx_i] & polm[idx_j]) | (is_lp[idx_j] & polm[idx_i])
+        m = m & (idx_i != idx_j)
+        pos = jnp.cumsum(m, dtype=jnp.int32) - 1
+        dest = jnp.where(m & (pos < lp_capacity), pos, lp_capacity + 1)
+        a = jnp.full((lp_capacity,), nat, jnp.int32).at[dest].set(idx_i.astype(jnp.int32), mode='drop')
+        b = jnp.full((lp_capacity,), nat, jnp.int32).at[dest].set(idx_j.astype(jnp.int32), mode='drop')
+        return a, b, jnp.sum(m, dtype=jnp.int64)
+
+    def _lp_corr(x, a, b, w):
+        """Field correction (nat,3) at the polarizable sites of pairs (a, b):
+        -(bare field of the lone-pair charge) * exp(-c r^3), c = a_thole/alpha."""
+        xa = x.at[a].get(mode='fill', fill_value=0.0); xb = x.at[b].get(mode='fill', fill_value=0.0)
+        d = _min_image_ref(xb - xa, box, el)                     # same image as the field
+        z = jnp.sum(d * d, axis=1)
+        ok = (a < nat) & (b < nat) & (z <= rlp2) & (z > 1e-10)
+        zc = jnp.where(ok, z, 1.0); r = jnp.sqrt(zc); r3 = r * zc
+        la = is_lp.at[b].get(mode='fill', fill_value=False) & polm.at[a].get(mode='fill', fill_value=False) & ok
+        lb = is_lp.at[a].get(mode='fill', fill_value=False) & polm.at[b].get(mode='fill', fill_value=False) & ok
+        qa = q.at[a].get(mode='fill', fill_value=0.0); qb = q.at[b].get(mode='fill', fill_value=0.0)
+        ca = c_site.at[a].get(mode='fill', fill_value=0.0); cb = c_site.at[b].get(mode='fill', fill_value=0.0)
+        # bare field at a from q_b is -q_b d / r^3 (d = x_b - x_a): add +q_b d e^{-c r^3} / r^3
+        ea = jnp.where(la, w * qb * jnp.exp(-ca * r3) / r3, 0.0)
+        eb = jnp.where(lb, w * qa * jnp.exp(-cb * r3) / r3, 0.0)
+        ia = jnp.where(la, a, nat); ib = jnp.where(lb, b, nat)
+        E = jnp.zeros((nat, 3), x.dtype).at[ia].add(ea[:, None] * d, mode='drop')
+        return E.at[ib].add(-eb[:, None] * d, mode='drop')
+
+    def field_lp(x, idx_i, idx_j):
+        a, b, _ = lp_pairs(idx_i, idx_j)
+        E = _lp_corr(x, a, b, 1.0)
+        if has14:
+            E = E + _lp_corr(x, l14a, l14b, -redQ)
+        return E
+
+    def lp_count(idx_i, idx_j):
+        return lp_pairs(idx_i, idx_j)[2] if lp_damping else jnp.zeros((), jnp.int64)
+
     def build_field(x, idx_i, idx_j, rt=None):
         E = field_real(x, idx_i, idx_j)
         if has14:
@@ -132,6 +301,8 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
         E = E + field_excl(x)
         if has14:
             E = E + field_corr14(x)
+        if lp_damping:
+            E = E + field_lp(x, idx_i, idx_j)
         return E
 
     # ---------------- 2. pair geometry + Thole factors ----------------
@@ -172,23 +343,65 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
         fact = rinv * zinv * tau
         tfact = arf - fact * lamda3
         three_zf_l5 = 3.0 * zinv * fact * lamda5
+        if dipole_lr:
+            # T_LR takes tau(r) times the erf part off every listed pair inside rc
+            # (tau: APPLE&P's taper, so the total goes over smoothly from APPLE&P's T to
+            # T_erf across rtaper..ro instead of dropping to 0 at rc and jumping); fold it
+            # into the factors (field of mu_j: three_zf_l5 (mu_j.r) r + tfact mu_j)
+            B1e, B2e, _ = _erf_kernels(r, beta_d)
+            tfact = tfact + tau * B1e
+            three_zf_l5 = three_zf_l5 - tau * B2e
         # zero factors on masked pairs so they don't contribute to T.mu
         tfact = jnp.where(good, tfact, 0.0)
         three_zf_l5 = jnp.where(good, three_zf_l5, 0.0)
-        return {'rx': rx, 'ry': ry, 'rz': rz, 'r': r, 'rinv': rinv, 'good': good,
-                'c1ij': c1ij, 'expc1r3': expc1r3, 'tau': tau, 'dtau': dtau,
-                'tfact': tfact, 'three_zf_l5': three_zf_l5}
+        G = {'rx': rx, 'ry': ry, 'rz': rz, 'r': r, 'rinv': rinv, 'good': good,
+             'c1ij': c1ij, 'expc1r3': expc1r3, 'tau': tau, 'dtau': dtau,
+             'tfact': tfact, 'three_zf_l5': three_zf_l5}
+        if dipole_lr:
+            G['st_pol'] = recip['stencil'](x[pol_idx])            # once per step, outside the PCG
+            if n_lr_excl:
+                de = _min_image_ref(x[lx_j] - x[lx_i], box, el)
+                ze = jnp.sum(de * de, axis=1)
+                oke = (ze <= rcut2) & (ze > 1e-10)
+                Bx1, Bx2, Bx3 = _erf_kernels(jnp.sqrt(jnp.where(oke, ze, 1.0)), beta_d)
+                G.update(ex_d=de, ex_B1=jnp.where(oke, Bx1, 0.0), ex_B2=jnp.where(oke, Bx2, 0.0),
+                         ex_B3=jnp.where(oke, Bx3, 0.0))
+        return G
+
+    # ---------------- 2b. long-range dipole field T_LR.mu (dipole_lr) ----------------
+    def lr_field(p, G):
+        """T_LR p (nat,3): k-space + self (+ planar) at the polarizable sites, minus
+        the erf part of the excluded polarizable pairs. The listed pairs' erf part
+        is already in G's pair factors (town)."""
+        pp = p[pol_idx]
+        phig = recip['potential_grid_dip'](recip['spread_dipoles'](G['st_pol'], pp))
+        Ep = recip['field_from_grid'](G['st_pol'], phig) + c_self * pp
+        if slab_d:
+            Ep = Ep.at[:, 2].add(-elfact_d * jnp.sum(pp[:, 2]))
+        E = jnp.zeros((nat, 3), p.dtype).at[pol_idx].set(Ep)
+        if n_lr_excl:
+            E = E - _pair_field(p, lx_i, lx_j, G['ex_d'], G['ex_B1'], G['ex_B2'], nat)
+        return E
 
     # ---------------- 3. SCF ----------------
     def town(mu, G, idx_i, idx_j):
         return town_product(mu, idx_i, idx_j, G['rx'], G['ry'], G['rz'],
                             G['tfact'], G['three_zf_l5'], nat)
 
-    def scf(E, G, idx_i, idx_j, mu_init=None):
+    def scf(E, G, idx_i, idx_j, mu_init=None, extra_op=None):
+        if dipole_lr:
+            user_op = extra_op
+            if user_op is None:
+                extra_op = lambda p: lr_field(p, G)
+            else:
+                extra_op = lambda p: lr_field(p, G) + user_op(p)
         if solver == 'pcg':
             return solve_scf_pcg(E, alpha_atom, idx_i, idx_j, G['rx'], G['ry'], G['rz'],
                                  G['tfact'], G['three_zf_l5'], mu_init,
-                                 arf, tolpol, nat, scf_max_iter, scf_min_iter)
+                                 arf, tolpol, nat, scf_max_iter, scf_min_iter,
+                                 extra_op=extra_op)
+        if extra_op is not None:
+            raise ValueError('the coupled constant-potential solve needs the pcg solver')
         mu0 = jnp.zeros((nat, 3)) if mu_init is None else mu_init
         mu, niter = solve_scf(E, alpha_atom, idx_i, idx_j, G['rx'], G['ry'], G['rz'],
                               G['tfact'], G['three_zf_l5'], mu0,
@@ -234,12 +447,59 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
         # sum(mu . _recip_field) at fixed mu to 1.4e-15 (tests/bench_recip.py)
         return recip['qmu_grad'](tables(x) if rt is None else rt, mu)
 
+    def force_lp(x, mu, idx_i, idx_j):
+        """d/dx sum mu . (lone-pair field correction) at fixed mu (unscaled, as the
+        other parts): the exact gradient of the damping term."""
+        a, b, _ = lp_pairs(idx_i, idx_j)
+        mu = jax.lax.stop_gradient(mu)
+
+        def s(y):
+            E = _lp_corr(y, a, b, 1.0)
+            if has14:
+                E = E + _lp_corr(y, l14a, l14b, -redQ)
+            return jnp.sum(mu * E)
+        return jax.grad(s)(x)
+
+    def force_lr(x, mu, G, idx_i, idx_j):
+        """Gradient of the T_LR energy -1/2 mu.T_LR.mu at fixed mu (unscaled):
+        minus the erf pair forces of the listed pairs inside rc and of the
+        excluded pairs (closed form), minus d/dx of the dipoles' k-space energy
+        (jax.grad through the B-spline stencils). Self and planar parts do not
+        depend on x."""
+        mu = jax.lax.stop_gradient(mu)
+        good = G['good']; r = G['r']; tau = G['tau']
+        B1e, B2e, B3e = _erf_kernels(r, beta_d)
+        dpr = jnp.stack([G['rx'], G['ry'], G['rz']], axis=1)          # x_j - x_i
+        si = jnp.where(good, idx_i, nat); sj = jnp.where(good, idx_j, nat)
+        # pair energy -tau u_erf: force on i = -tau f_i(x_i - x_j) + u tau' (x_i - x_j)/r
+        #                                    = tau f_i(dpr) - u tau' dpr / r
+        f = _pair_force(mu, si, sj, dpr, jnp.where(good, tau * B2e, 0.0),
+                        jnp.where(good, tau * B3e, 0.0), nat)
+        if taper_on:
+            mi = mu[idx_i]; mj = mu[idx_j]
+            u = (B1e * jnp.sum(mi * mj, axis=1)
+                 - B2e * jnp.sum(mi * dpr, axis=1) * jnp.sum(mj * dpr, axis=1))
+            g = jnp.where(good, -u * G['dtau'] / r, 0.0)[:, None] * dpr
+            f = f.at[si].add(g, mode='drop').at[sj].add(-g, mode='drop')
+        if n_lr_excl:
+            f = f + _pair_force(mu, lx_i, lx_j, G['ex_d'], G['ex_B2'], G['ex_B3'], nat)
+
+        def uk(y):
+            st = recip['stencil'](y[pol_idx])
+            Q = recip['spread_dipoles'](st, mu[pol_idx])
+            return 0.5 * jnp.sum(Q * recip['potential_grid_dip'](Q))
+        return f - jax.grad(uk)(x)
+
     def forces(x, mu, G, idx_i, idx_j, rt=None):
         f_pol = force_main(x, mu, G, idx_i, idx_j) + force_excl(x, mu)
         if has14:
             f_pol = f_pol + force_c14(x, mu)
         if recip_qmu_force:
             f_pol = f_pol + force_recip_qmu(x, mu, rt)
+        if lp_damping:
+            f_pol = f_pol + force_lp(x, mu, idx_i, idx_j)
+        if dipole_lr:
+            f_pol = f_pol + force_lr(x, mu, G, idx_i, idx_j)
         return COULOMB_CONST * f_pol
 
     # ---------------- all together ----------------
@@ -257,27 +517,43 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
             E_pol = energy(E, mu, r)
         with jax.named_scope('gomd_pol_forces'):
             f_pol = forces(x, mu, G, idx_i, idx_j, rt)
-        return E_pol, f_pol, mu, {'niter': jnp.asarray(niter).astype(jnp.int32)}
+        stats = {'niter': jnp.asarray(niter).astype(jnp.int32)}
+        if lp_damping:
+            stats['nlp'] = lp_count(idx_i, idx_j)
+        return E_pol, f_pol, mu, stats
 
+    field_parts = {'real': field_real, 'real14': field_real14, 'recip': field_recip,
+                   'excl': field_excl, 'corr14': field_corr14}
+    force_parts = {'main': force_main, 'excl': force_excl, 'c14': force_c14,
+                   'recip_qmu': force_recip_qmu}
+    if lp_damping:
+        field_parts['lp'] = field_lp            # (x, idx_i, idx_j): the damping correction
+        force_parts['lp'] = force_lp            # (x, mu, idx_i, idx_j): its gradient term
+    if dipole_lr:
+        force_parts['lr'] = force_lr            # (x, mu, G, idx_i, idx_j): T_LR force term
     return {
+        'dipole_lr': bool(dipole_lr), 'n_lr_excl': n_lr_excl,
+        'dipole_beta': (beta_d if dipole_lr else None),
+        'lr_field': (lr_field if dipole_lr else None),   # (p, G) -> T_LR p minus listed pairs' erf
         'geometry': geometry, 'field': build_field,
-        'field_parts': {'real': field_real, 'real14': field_real14, 'recip': field_recip,
-                        'excl': field_excl, 'corr14': field_corr14},
+        'field_parts': field_parts,
         'town': town, 'scf': scf, 'energy': energy, 'forces': forces,
-        'force_parts': {'main': force_main, 'excl': force_excl, 'c14': force_c14,
-                        'recip_qmu': force_recip_qmu},
+        'force_parts': force_parts,
         'compute': compute,
         'has14': has14, 'solver': solver, 'tolpol': tolpol,
         'alpha_atom': alpha_atom, 'arf': arf, 'nat': nat, 'recip': recip,
+        'lp_damping': bool(lp_damping), 'lp_count': lp_count, 'lp_capacity': lp_capacity,
     }
 
 
 def make_polarization_fn(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
-                         recip_qmu_force=True, solver='jacobi', recip=None):
+                         recip_qmu_force=True, solver='jacobi', recip=None, lp_damping=False,
+                         lp_damping_a=A_THOLE, dipole_lr=False):
     """jit'd compute_polarization(x, idx_i, idx_j, mu_init=None, rt=None)
-    -> (E_pol, f_pol, mu, {'niter'}). Arguments: see make_polarization_parts."""
+    -> (E_pol, f_pol, mu, {'niter'[, 'nlp']}). Arguments: see make_polarization_parts."""
     parts = make_polarization_parts(D, kx, ky, kz, scf_max_iter=scf_max_iter,
                                     scf_min_iter=scf_min_iter,
                                     recip_qmu_force=recip_qmu_force, solver=solver,
-                                    recip=recip)
+                                    recip=recip, lp_damping=lp_damping,
+                                    lp_damping_a=lp_damping_a, dipole_lr=dipole_lr)
     return jax.jit(parts['compute'])

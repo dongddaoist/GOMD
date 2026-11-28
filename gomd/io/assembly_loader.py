@@ -213,4 +213,24 @@ def load_m2_system(input_dir, ref_pkg_dir):
         'pol_data': pol_data,
         # control
         'dt': float(p.delt),
+        # dispersion (P5 slab tail correction): vdW type per site and the -C/r^6
+        # coefficient per vdW type pair (kcal/mol A^6), as the splines use them
+        'vdw_type': np.asarray(ff.non_of_charge, dtype=np.int32)[atomtype],
+        'vdw_C6': _c6_matrix(ff),
+        'c6_charge_pairs': _c6_charge_pairs(ff, atomtype),
     }
+
+
+def _c6_matrix(ff):
+    """C (kcal/mol A^6) of E = A exp(-B r) - C / r^6 for every vdW type pair."""
+    n = int(ff.num_nbtypes)
+    tn = np.asarray(ff.typen)[:n, :n]
+    return np.asarray(ff.nonbonded, dtype=np.float64)[2][tn]
+
+
+def _c6_charge_pairs(ff, atomtype):
+    """C per pair of the charge types present, by the route the splines take
+    (typee -> map_types -> nonbonded), for checking _c6_matrix."""
+    ts = np.unique(np.asarray(atomtype))
+    te = np.asarray(ff.typee); mp = np.asarray(ff.map_types)
+    return {(int(a), int(b)): float(np.asarray(ff.nonbonded)[2, mp[te[a, b]]]) for a in ts for b in ts}

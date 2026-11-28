@@ -1,16 +1,29 @@
 # GOMD — Complete Technical Documentation
 
 **GOMD (GPU-accelerated Open MD)** is a from-scratch JAX/GPU molecular dynamics
-engine for the **APPLE&P polarizable force field**. It reproduces a validated
+engine for **polarizable force fields**. Its inputs currently use the
+**APPLE&P-styled format**: the APPLE&P force field served as the worked example,
+and a new input format will be adopted later. In this record "APPLE&P" names
+that example model and format. It reproduces a validated
 Python/Fortran reference (kept in `pkg/`) bit-for-bit and owns every layer of
 the science stack, so the polarization SCF can later be replaced by ML
 (roadmap step 3).
 
-Target system: PEO polymer electrolyte, Li⁺ + FSI⁻, **8,716 sites** (7,400 atoms
-+ 1,316 lone-pair/dummy sites). Runs on Google Colab GPUs (`GOMD_colab.ipynb`,
-current JAX / Python 3.12) and on OSC Pitzer (Tesla V100-PCIE-16GB, conda env
-`newenv2`, JAX 0.4.13, CUDA 11.8, Python 3.8), where the timings below were
-measured. The code is checked against both Python grammars.
+Target systems:
+- `md-input`: LiFSI in F5DEE (a fluorinated 1,2-diethoxyethane, C₆H₉F₅O₂):
+  36 Li⁺, 36 FSI⁻, 320 F5DEE, **8,716 sites** (7,400
+  atoms + 1,316 lone-pair/dummy sites), periodic;
+- `md-input3`: Zn²⁺ electrolyte between two graphite electrodes held at
+  constant potential, **17,544 sites**, slab (§4.23–4.38).
+
+User-facing pages (how to run each feature, with every option) are in
+`README.md` and `docs/`. This file is the development record: design, validation
+and the dated work log.
+
+Runs locally on an RTX 5070 Laptop GPU (8 GB) under WSL (`tools/wsl_run.sh`,
+conda env `gomd`), where the timings below were measured, and on Google Colab
+GPUs (`GOMD_colab.ipynb`, current JAX / Python 3.12). The code still keeps to
+the Python 3.8 grammar of the older OSC Pitzer environment (V100, JAX 0.4.13).
 
 ---
 
@@ -21,24 +34,46 @@ measured. The code is checked against both Python grammars.
 | M1 | JAX scaffold (pytree state, velocity Verlet) | done (scaffold code retired) |
 | M2 | Full **classical** APPLE&P MD | done, validated |
 | M3 | **Polarization** — field, SCF, energy, forces — wired into the step loop | done, validated |
-| M4 | Performance: on-device neighbor list, `lax.scan` loop, `segment_sum` pair kernel | done |
-| M5 | NVT (Nose–Hoover chain); MLIP provider (UMA via fairchem) run alongside the PFF or driving the dynamics; Colab runner; self-test | done (UMA itself not yet run on a GPU, §6) |
+| M4 | Performance: on-device neighbor list, `lax.scan` loop, `segment_sum` pair kernel, PCG with a predicted SCF start | done |
+| M5 | NVT (Nose–Hoover chain); MLIP provider (UMA via fairchem) run alongside the PFF or driving the dynamics; Colab runner; self-test | done (UMA validated on a Colab L4, §4.22) |
+| M6 | Constant-potential electrodes: fixed electrodes, slab (2D) Ewald, PME, constant potential coupled to the induced dipoles | P0–P5 done and validated (§4.23–4.29) |
+| M6, P6–P7 | Production outputs, lone-pair Thole damping, and the long-range dipole–dipole term for slab runs (APPLE&P short range + full dipole Ewald, the electrode default) | done and validated (§4.30–4.36); production runs under way (§4.37–4.38) |
 
-Measured on the V100 (200-step runs):
+Measured on the RTX 5070 Laptop GPU, 2026-11-17 to 11-25 (NVE runs of
+200–2,000 steps, and NVT production runs; §7 has the history):
 
-| Force field | ms/step |
-|-------------|---------|
-| Classical | **9.2** (down from ~800 with the host-loop driver) |
-| Full polarizable | **53–58**, 56 average |
+| System | Force field | ms/step |
+|--------|-------------|---------|
+| `md-input`, 8,716 sites, periodic | classical | **6.6** |
+| `md-input` | polarizable (PCG + predicted start, tolpol 1e-8) | **21.6** |
+| `md-input3`, 17,544 sites, 205 Å slab, PME | classical, constant potential at 2 V | **15.7** (16.4 with fixed charges) |
+| `md-input3` | polarizable, fixed electrode charges | **44** |
+| `md-input3` | polarizable, constant potential at 2 V (tolpol 1e-9) | **64** (69 before P4) |
+| `md-input3` | production settings: the above + NVT, dispersion, lone-pair damping (§4.31), real-space dipole–dipole only (`--dipole-lr off`) | **69.5** (≈39 h per ns) |
+| `md-input3` | production settings with the long-range dipole–dipole term, the slab default since P7 (tolpol 1e-10; §4.36) | **94.8** (52.7 h per ns) |
+
+On a Colab L4 the production settings without the long-range term ran at
+81 ms/step (44.9 h per ns; the notebook's cell 12 benchmark, 2026-11-20,
+recorded in PROJECT_STATUS.md, P6-1). The L4 has not been timed with the term
+on.
+
+The old Fortran code ran `md-input3` at about 225 ms/step on 40 MPI ranks. The
+laptop GPU switches between two clock states (up to ±50 %), so compare only
+runs made back to back. The V100 numbers quoted before 2026-11-17 (9.2 ms/step
+classical, 56 polarizable) came from the earlier engine; §7 keeps them as
+history.
 
 The 2026-11-16 release also changes two defaults for energy conservation
 (§4.8, §4.14): SHAKE tolerance 1e-12 (the reference's 1e-6 makes the total
 energy ring by ±4 kcal/mol every other step) and the k-space charge–dipole
-polarization force, which the reference omits. `--reference-parity` restores
-the reference behaviour.
+polarization force, which the reference omits. Two later defaults also depart
+from the reference: Thole damping of the lone-pair fields (`--lp-damping`, §4.31)
+and, in slab runs, the long-range dipole–dipole term (`--dipole-lr`, §4.34).
+`--reference-parity` restores the reference behaviour; §4.19 lists everything it
+switches.
 
-In development (not in this tree): hybrid PFF/MLIP regions, the
-constant-potential method, coupled electron–ion transport.
+In development (not in this tree): hybrid PFF/MLIP regions, coupled
+electron–ion transport.
 
 ---
 
@@ -48,10 +83,21 @@ constant-potential method, coupled electron–ion transport.
 GOMD/
 ├── gomd/                          # the engine (import root: python -m gomd.main_scan)
 │   ├── main_scan.py               # driver — THE one you run
+│   ├── mlip_md.py                 # MLIP-only MD on lone-pair-free systems from extended XYZ (§4.22)
 │   ├── integrator_scan.py         # MD step (pre_force / force / post_force) + lax.scan runner
 │   ├── thermostat.py              # Nose–Hoover chain (NVT), port of the reference
-│   ├── selftest.py                # python -m gomd.selftest: forces vs autodiff, NHC + torsion vs reference, MLIP plumbing
+│   ├── electrodes.py              # electrode selection, graphene snapping, slab box (§4.23)
+│   ├── cpm.py                     # constant-potential electrode charges (§4.26–4.29)
+│   ├── poisson.py                 # laterally averaged charge density, field and potential along z (§4.28)
+│   ├── profiles_io.py             # time-averaged profile sums -> _profiles.npz / _poisson.csv / _density.csv (§4.30)
+│   ├── species.py                 # molecules and species of a loaded system (§4.30)
+│   ├── selftest.py                # python -m gomd.selftest: forces vs autodiff, NHC + torsion vs reference, k-space, MLIP plumbing
 │   ├── profile_step.py            # python -m gomd.profile_step: per-phase GPU timing, stale-list check, SCF solvers
+│   ├── tools/
+│   │   ├── merge_segments.py      # join restart segments of one electrode run (§4.30)
+│   │   ├── felt_field.py          # which field the induced dipoles feel (§4.32)
+│   │   └── edl_check.py           # progress check of an electrode run against a reference (§4.37)
+│   ├── tests/                     # check and benchmark scripts (docs/testing-and-performance.md lists them)
 │   ├── mlip/
 │   │   ├── client.py              # MLIPProvider: x -> (E kcal/mol, F kcal/mol/Å), starts the server
 │   │   ├── server.py              # standalone MLIP process (UMA via fairchem, or mock); numpy only
@@ -64,6 +110,10 @@ GOMD/
 │   │   ├── pair_splined_segsum.py # fp32 pair kernel with segment_sum scatter (default)
 │   │   ├── bonded.py              # bonds / bends / torsions / impropers
 │   │   ├── ewald.py               # explicit-k reciprocal + self + exclusion correction
+│   │   ├── recip_shared.py        # one shared k-space pass for energy, forces and the SCF field (§4.7b)
+│   │   ├── pme.py                 # smooth PME for charges and (P7) dipoles (§4.25, §4.34)
+│   │   ├── ewald2d_ref.py         # numpy slab-Ewald and dipolar-Ewald references (§4.24, §4.33)
+│   │   ├── slab_dispersion.py     # long-range dispersion correction for the slab (§4.29)
 │   │   ├── dummy.py               # lone-pair placement + force redistribution
 │   │   ├── all_forces.py          # classical force field: sums the terms above
 │   │   ├── polarization.py        # SCF solver, polarization energy, main induced force
@@ -73,13 +123,22 @@ GOMD/
 │   ├── constraints/
 │   │   └── shake.py               # Jacobi SHAKE (lax.while_loop)
 │   └── io/
-│       └── assembly_loader.py     # numpy → JAX boundary: one-time reference setup
+│       ├── assembly_loader.py     # numpy → JAX boundary: one-time reference setup
+│       ├── restart.py             # restart input directories (§4.21)
+│       ├── trajectory.py          # DCD + PDB trajectory output and reader (§4.30)
+│       ├── xyz.py                 # extended XYZ for MLIP systems
+│       ├── make_lp_free.py        # lone-pair-free copy of a system (§4.22)
+│       └── make_subsystem.py      # smaller MLIP test systems of complete molecules (§4.22)
 ├── pkg/                           # reference Python package (20 modules) — ground truth + setup
 ├── md-input/                      # ff.dat, coords.inp, connectivity.dat, mdrun.params
-├── md-input2/                     # system.xyz: md-input without lone pairs, for MLIP runs (§4.22)
+├── md-input2/                     # system.xyz, sphere_2000.xyz: lone-pair-free systems for MLIP runs (§4.22)
+├── md-input3/                     # graphite | Zn²⁺ electrolyte | graphite cell, + params.h (§4.23)
 ├── md-output/                     # logs are written here
+├── tools/wsl_run.sh               # run GOMD in WSL from Git Bash (mirrors the tree into ~/gomd_run)
 ├── run_scan_md.slurm              # SLURM script (classical or polarizable)
 ├── GOMD_colab.ipynb               # Google Colab runner (Drive: My Drive/GOMD/code/GOMD)
+├── README.md                      # user-facing overview, links to docs/
+├── docs/                          # user-facing feature pages (getting started, engine, polarization, electrostatics, constant potential, tools, MLIP, testing)
 ├── GOMD_DOCUMENTATION.md          # this file
 └── PROJECT_STATUS.md              # done / open tracker and change log
 ```
@@ -176,7 +235,7 @@ exactly. Forces are scatter-summed, so pair ordering is irrelevant.
   outside 13 Å. Such pairs lie in the skin and every kernel masks them by
   rcut. The earlier claim of a "bit-identical" pair set was off by exactly
   this one pair. Self-test check 7 runs this comparison.
-- `tile`: 512 by default; raise on the V100 (1024–2048) for more parallelism.
+- `tile`: 512 by default; a larger GPU (V100, A100) may gain from 1024–2048.
 - With rcut 12 Å + skin 1 Å the list holds 3,354,520 pairs; capacity
   4,193,150.
 - **Validity checks (2026-11-17)** — written, not yet run on a GPU:
@@ -543,34 +602,46 @@ default; `--gpu` uses the JAX default backend) builds its reference from
      for contrast. `--skip-pol` skips both;
 7. the on-device neighbor build against the host cell-list build: same pairs
    (except those within fp32 rounding of rlist), (i, j) order, `(0,0)`
-   padding.
+   padding;
+8. the shared k-space pass (`recip_shared`, §4.7b) against the separate
+   passes: classical reciprocal energy and force, the SCF field, and the
+   k-space Q–μ force in closed form against autodiff (relative 1e-10);
+   - 8b. smooth PME (spacing 1 Å, order 8) against a converged explicit-k
+     sum with kmax 14/14/14 (relative 1e-5).
 
-Exit code 0 only if every check passes.
+The run prints 15 results; `md-output/test_selftest.txt` records 15/15 in
+93 s on the CPU backend. `--skip-mlip` skips the MLIP round trip. Exit code 0
+only if every check passes.
 
 ### 4.19 `main_scan.py` — the driver
 Loads via the assembly loader, resolves the ensemble, builds k-vectors and
 self-energy, sizes the pair capacity from one host build, builds the
 polarization function if `--polarizable`, starts the MLIP server if `--mlip`,
 then runs the trajectory. PFF propagation runs in `lax.scan` chunks of
-gcd(`--print-every`, `--compare-every`) steps; the first chunk is a discarded
-warm-up compile. MLIP propagation runs one host round trip per step.
+gcd(`--print-every`, `--compare-every`, and `--traj-every` when set) steps; the
+first chunk is a discarded warm-up compile. MLIP propagation runs one host round
+trip per step. A SIGINT takes effect only when the running chunk returns, and
+then no final restart or profiles are written; stop a long run right after a
+restart write (§4.37). The full user-facing option reference is
+`docs/md-engine.md`.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--input-dir`, `--ref-dir` (required) | | inputs; reference package |
 | `--steps`, `--print-every`, `--rebuild-every` | 200, 50, 100 | rebuild-every = scheduled interval, 0 = only on drift |
+| `--dt` | `mdrun.params` | time step, fs |
 | `--skin`, `--nb-capacity` | 1.0 Å, 1.25 | rlist − rcut; pair capacity as a multiple of the first build |
 | `--cut-capacity` | 1.10 | per-step list of pairs inside rcut + 0.05 Å, as a multiple of the first count; 0 = off |
-| `--restart-dir`, `--restart-every` | `<out>_restart`, 0 | restart input directory, written at the end (and every N steps); `none` disables (§4.21) |
+| `--restart-dir`, `--restart-every` | `<out without its extension>_restart`, 0 | restart input directory, written at the end (and every N steps); `none` disables (§4.21) |
 | `--no-drift-rebuild` | off | no drift trigger; the log reports pairs a stale list missed |
 | `--polarizable` | off | full induced-dipole force field |
 | `--ensemble auto\|nve\|nvt` | auto | auto = `mdrun.params`; NPT is refused |
-| `--tolpol`, `--scf-max-iter` | file, 50 | SCF tolerance on max\|Δμ\|² |
+| `--tolpol`, `--scf-max-iter` | file, 50 | SCF tolerance on max\|Δμ\|². Without `--tolpol` the file value is tightened to 1e-12 with damped charges (`--cpm-rate` < 1), else to 1e-10 with the long-range dipole term |
 | `--scf-solver pcg\|jacobi` | pcg (jacobi with `--reference-parity`) | PCG: residual test, variational energy (§4.11) |
 | `--scf-guess predict\|cold` | predict with pcg, cold with jacobi | predict = extrapolate the last 3 steps |
-| `--shake-tol`, `--shake-max-iter` | 1e-12, 100 | SHAKE tolerance on mean(Δd²)² |
+| `--shake-tol`, `--shake-max-iter` | 1e-12, 100 | SHAKE tolerance on mean(Δd²)². The value in `mdrun.params` is not used (the reference keeps its own 1e-6) |
 | `--reference-pol-forces` | off | drop the k-space charge–dipole force |
-| `--reference-parity` | off | SHAKE 1e-6 + `--reference-pol-forces` |
+| `--reference-parity` | off | the reference model and solver: SHAKE 1e-6, `--reference-pol-forces`, Jacobi SCF with a cold start, lone-pair damping off, explicit-k (refuses `--kspace pme`), long-range dipole term off (refuses `--dipole-lr on`) |
 | `--mlip none\|uma\|mock` | none | ML potential |
 | `--propagate pff\|mlip` | pff | which engine drives the dynamics |
 | `--compare-every N` | `--print-every` | evaluate the other engine every N steps |
@@ -578,6 +649,18 @@ warm-up compile. MLIP propagation runs one host round trip per step.
 | `--mlip-model`, `--mlip-task`, `--mlip-settings`, `--mlip-device` | uma-s-1p2p1, omol, default, auto | fairchem options |
 | `--mlip-python` | this Python | interpreter for the MLIP server |
 | `--charge`, `--spin` | Σq rounded, 1 | UMA omol |
+| `--electrode-lower`, `--electrode-upper`, `--electrode-geometry`, `--slab-height` | none, flat | fixed electrodes and the slab box (§4.23, §4.24) |
+| `--kspace auto\|explicit\|pme`, `--pme-spacing`, `--pme-order` | auto, 1.0 Å, 6 | auto = PME with electrodes (§4.25) |
+| `--cpm-dv`, `--cpm-psi-lower`, `--electrode-eta` | off, −ΔV/2, 1.979 Å⁻¹ | constant potential (§4.26, §4.27) |
+| `--cpm-ramp` | 0 ps | ramp Ψ from 0 over this time; logs W_psi and TE + W_psi (§4.28) |
+| `--cpm-rate` | 1 | electrode charge relaxation per step, q += r (q* − q); 1 = exact solve; r < 1 logs dV_el and W_q (§4.29) |
+| `--slab-dispersion`, `--disp-bin` | off, 0.05 Å | long-range dispersion correction for the slab, every step, exact gradient (§4.29) |
+| `--charge-every` | 10 | electrode totals and layer charges to `<out>_charges.csv`; 0 = off. This and the Poisson/density/profile outputs below are written only with constant potential (`--cpm-dv`), not with fixed electrodes alone |
+| `--poisson-every`, `--poisson-start`, `--poisson-bin` | 10, end of ramp, 0.1 Å | time-averaged Poisson and density profiles to `<out>_poisson.csv`, `<out>_density.csv`, raw sums `<out>_profiles.npz` (§4.30); 0 = off |
+| `--traj-every` | 0 | DCD trajectory + PDB topology every N steps (§4.30) |
+| `--lp-damping on\|off`, `--lp-damping-a` | on (off with `--reference-parity`), 2.5 | Thole-damp lone-pair fields on the induced dipoles, c = a/α (§4.31) |
+| `--dipole-lr auto\|on\|off`, `--dipole-beta` | auto: on for polarizable electrode (slab) runs, off in bulk and with `--reference-parity`; β 0.30 Å⁻¹ | APPLE&P short range + full dipole Ewald (k-space on the PME grid, self, planar), §4.33–4.34. On in bulk needs `--kspace pme` |
+| `--continue-on-scf-cap` | off | only warn when the SCF hits `--scf-max-iter` (default: stop, keep the last good restart) |
 | `--cpu`, `--out` | | |
 
 Log: NVE `step PE KE TE [scf_it] ms/step`; NVT
@@ -595,6 +678,1070 @@ Log: NVE `step PE KE TE [scf_it] ms/step`; NVT
 - A summary line closes the run. With an
 MLIP the driver sets `XLA_PYTHON_CLIENT_PREALLOCATE=false` before JAX starts,
 so JAX does not reserve 75% of the GPU the MLIP server also uses.
+
+### 4.38 Long-range dipole–dipole term, P7-4: the 2 V branch (2026-11-25 to 11-26)
+- **Run:** `edl_lr_v2_seg001`, from the 0 V restart at t = 263 ps, term on,
+  tolpol 1e-10.
+  - `--cpm-dv 2.0 --cpm-ramp 10`; the Poisson average runs from the end of
+    the ramp (273 ps).
+  - It continues the 0 V state exactly: the initial PE and Q_lower equal
+    the 0 V run's step 480,000. 94.7 ms/step.
+  - Stopped at the user's request after the t = 493 ps restart
+    (`md-output/edl_lr_v2_seg001_restart`).
+  - Outputs: `_check.txt` and `_analysis.txt` in `md-output/`.
+- **Electrode charge.**
+  - Q_lower goes −0.23 → −0.61 e by the end of the ramp, then
+    −0.706 ± 0.042 e over 393–493 ps. So ΔQ = −0.47 e for +2 V, which is
+    0.30 μF/cm² for the cell (A = 1,157 Å²).
+  - The fit over everything since the ramp is −0.46 ± 0.22 me/ps (10 ps
+    blocks), −0.48 ± 0.16 (20 ps) and −0.40 ± 0.20 (40 ps), with the errors
+    corrected for lag-1 autocorrelation.
+  - **It is still creeping at about −0.5 e/ns.** APPLE&P alone crept at
+    −0.36 e/ns at 1–2 ns after its branch.
+  - A 100 ps second-half test (+0.21 ± 0.42 me/ps) cannot see this, so
+    judge a plateau from the whole post-ramp period.
+- **Potential profile.**
+  - ψ is flat at 55–75 Å (+0.64 V above the lower electrode) and at
+    120–155 Å (about 1.9–2.0 V).
+  - Between them, 1.2–1.3 V drops over about 50 Å.
+  - The drop ψ(117.5–127.5 Å) − ψ(67.5–77.5 Å) is +1.23, +1.28 and +1.24 V
+    in windows 273–373, 373–423 and 423–473 ps. These are differences of
+    the cumulative profile sums copied at each restart. The profile repeats
+    bin by bin to within about 0.1 V.
+  - The 0 V run's bulk is flat to within ±0.2 V (the same difference is
+    +0.18 V).
+- **What sits there.**
+  - 31 of the 40 Zn²⁺ and about half the OTf⁻ are at 95–135 Å, and none of
+    either is near the upper electrode. The per-slab counts are the same at
+    0 V and 2 V.
+  - z MSD of molecular centres over 200 ps: Pyr14⁺ and TFSI⁻ 1.8–2.0 Å²
+    (D_z ≈ 4–5e-11 m²/s); Zn²⁺ and OTf⁻ 0.6–0.8 Å² (caged); DME
+    3.9e-10 m²/s. The values are the same at 0 V.
+- **Unresolved.**
+  - Linear response at that Pyr/TFSI mobility under 24 mV/Å should move
+    about 0.7 e in 200 ps and shrink the drop. Neither happens.
+  - Either the drop is a structural potential tied to the frozen
+    Zn²⁺/OTf⁻ arrangement, or transport over long distances is much slower
+    than the 200 ps MSD shows.
+  - If the drop is a field that will discharge at the present EDL
+    capacitances, Q_lower would end near −1.4 e.
+- **The fix at 2 V.** felt_field (273–493 ps, 60–150 Å) gives E_felt
+  −0.009, E_tot −0.016 and E_free −0.023 V/Å, with P/ε₀ = 0.29 E_free.
+  - The dipoles feel about the Poisson field. APPLE&P alone had
+    P/ε₀ = 1.03 E_free and felt fields of −1.3 to −1.5 V/Å (§4.32).
+  - ε∞ from the ratio (≈ 1.4) is poorly determined, because the bulk field
+    is small and slab values swing by ±0.1 V/Å. The controlled check of
+    §4.35 (≈ 2) stands.
+  - Read ε∞ as 1/(1 − (P/ε₀)/E_free) for runs with the term on. felt_field's
+    last line ("with the depolarization field …", 1.29 here) adds −P/ε₀ to a
+    near-field factor that already contains it. That line is meant for
+    `--dipole-lr off` runs (§4.32).
+
+### 4.37 Long-range dipole–dipole term, P7-4: the 0 V equilibration and the early-stop check (2026-11-25)
+- **Run:** `edl_lr_v0_seg001`, 0 V, from P7-3's 23 ps restart, term on,
+  tolpol 1e-10. Planned to 1,003 ps (about 52 h on the laptop). The user
+  asked to verify the fix first and stop early once it is confirmed.
+- **Tool:** `python -m gomd.tools.edl_check PREFIX --ref REF1,REF2
+  [--block 20] [--edl 10]` (the block default is 20 ps; the checks here used
+  `--block 10`).
+  - It reads a run while it is still being written (`read_dcd` now stops at
+    the last complete frame).
+  - Per block it prints Q_lower, the electrolyte's permanent-charge M_z
+    about the mid-plane, and the net mobile charge and ion counts within
+    `--edl` Å of each electrode, for the run and for a reference from the
+    same start. It also prints the run's second-half Q trend.
+  - Ion counts use the unweighted mean z of each molecule's sites, lone
+    pairs included. The density CSV uses the centre of mass instead.
+- **Result at t = 254 ps** (230 ps into the run;
+  `md-output/edl_lr_v0_seg001_check.txt`). The reference is the APPLE&P-only
+  0 V run (`edl_v0_seg001` + `seg002`):
+
+  | t (ps) | Q_lower, term on (e) | Q_lower, APPLE&P alone | M_z, term on (e·Å) | M_z, APPLE&P alone |
+  |---|---|---|---|---|
+  | 23–33 | −0.107 | −1.103 | −13 | +68 |
+  | 63–73 | −0.136 | −1.755 | −12 | +111 |
+  | 113–123 | −0.150 | −2.425 | −17 | +190 |
+  | 163–173 | −0.193 | −2.529 | −26 | +232 |
+  | 243–253 | −0.216 | −2.728 | −28 | +260 |
+
+  - Second half (138–254 ps), term on: Q_lower −0.208 ± 0.031 e, trend
+    −0.20 ± 0.11 me/ps. APPLE&P alone at the same stage: −4.8 me/ps. On its
+    plateau (583–1,003 ps): −0.37 me/ps at −3.0 e.
+  - Block means flat since about 133 ps: Q −0.19 to −0.23 e, M_z −26 ± 3 e·Å.
+  - Ion counts near the electrodes stay within ±1 molecule. The one change is
+    OTf⁻ at the upper electrode, 3 → 4, at about 195 ps.
+  - **The fix is confirmed.** After 230 ps the two models differ by 2.5 e in
+    electrode charge, about 80 times the block sd, and by 290 e·Å in M_z.
+    Where the residual −0.2 e comes from is not determined.
+  - NVT H_ext +0.065 kcal/mol/ps; 91.8 ms/step.
+- **Stopped at t = 263 ps** (2026-11-25), right after the restart write.
+  - The restart `md-output/edl_lr_v0_seg001_restart` (t = 263.000 ps) is
+    the 0 V start for what follows.
+  - A SIGINT to the driver takes effect when the running jitted chunk
+    returns, up to one `--print-every` interval later.
+  - The Poisson, density and profile files are rewritten at every restart,
+    so a stopped run keeps them up to its last restart.
+
+### 4.36 Long-range dipole–dipole term, P7-3: physics check and timing (2026-11-24)
+- **SCF tolerance with the term on** (NVE at 2 V, 1 ps, md-input3, from the
+  same 2 ps NVT state; TE slope in kcal/mol/ps):
+
+  | tolpol | TE slope | SCF products | ms/step |
+  |---|---|---|---|
+  | 1e-9 | +2.42 | 2.37 | 88.5 |
+  | 1e-10 | **+0.04** | 3.00 | **94.3** |
+  | 1e-11 | +0.04 | 3.47 | 99.3 |
+  | 1e-12 | −0.02 | 4.00 | 105 |
+
+  1e-10 is enough. **Driver default with the term on: tolpol 1e-10**
+  (changed from P7-2's 1e-12); `--tolpol` overrides. For comparison,
+  APPLE&P alone at 1e-9 is +0.3 at 69 ms/step. So the term costs +37 % per
+  step in this NVE comparison (94.3 against 69 ms): +25 ms, of which ~6 is
+  the tighter tolerance. The NVT production figure below, 94.8 against
+  69.5 ms/step, is +36 %.
+- **Static check on one frame** (`edl_v0_seg002_restart` at 0 V: the
+  positions equilibrated under APPLE&P alone; dipoles and electrode charges
+  from the coupled solve; `tests/p7_field_decomposition.py`). These are
+  α-weighted bulk (60–150 Å) means of the z-field the dipoles feel, in V/Å:
+
+  | | felt μ/α | from charges | APPLE&P dipoles | T_LR | Poisson E_free | P/ε₀ |
+  |---|---|---|---|---|---|---|
+  | off | −1.387 | −1.395 | +0.008 | 0 | −1.000 | −1.028 |
+  | on | −0.543 | −0.814 | +0.007 | **+0.264 = −0.655 P/ε₀** | −0.419 | −0.403 |
+
+  - T_LR supplies −0.655 P/ε₀, the far-field depolarization (continuum
+    value −2/3 P/ε₀).
+  - The APPLE&P near sum averages to about 0, as in the cubic-lattice test.
+  - Against the charge field they feel, the dipoles now respond with
+    P/ε₀ = χ′/(1 + 0.655 χ′) = 0.50 of it (ε∞ ≈ 2.0). APPLE&P alone gives
+    0.74 (no depolarization).
+  - Q_lower goes from −2.96 to +0.76 e, and the induced M_z from −646 to
+    −247 e·Å.
+  - **But on this frozen frame the charges' field at the polarizable sites
+    exceeds the laterally averaged free field by −0.39 V/Å**, the same with
+    and without the term. It is local structure: the ions and solvation
+    shells were arranged under the overpolarized model. So P/ε₀ is still
+    0.96 of the macroscopic E_free here, and only the dynamics can test the
+    macroscopic screening.
+  - `tests/p7_static_screening.py` prints the coarse Poisson-level
+    comparison for one frame.
+- **Dynamics:** 20 ps NVT at 0 V from md-input3 (t = 3 ps, the start of
+  `edl_v0_seg001`), term on, tolpol 1e-10, β 0.30 (`md-output/p7_v0_lr20ps_*`;
+  all numbers in `md-output/p7_v0_lr20ps_analysis.txt`). It is compared with
+  the first 20 ps of `edl_v0_seg001` (APPLE&P alone, same start):
+
+  | | APPLE&P alone | + full dipole Ewald |
+  |---|---|---|
+  | Q_lower, 3–4 ps (e) | +0.01 | −0.03 |
+  | Q_lower, 12–13 ps | −0.51 | −0.03 |
+  | Q_lower, 22–23 ps | −0.92 | −0.07 |
+  | Q_lower, 13–23 ps mean ± sd | −0.73 ± 0.13 | **−0.06 ± 0.03** |
+  | electrolyte M_z at 4 / 13 / 23 ps (e·Å, permanent charges) | +4 / +28 / +63 | −8 / −2 / −7 |
+  | bulk E_felt = Σμ_z/Σα (V/Å) | −0.69 | **+0.006** |
+  | bulk E_tot (Poisson) | +0.016 | +0.003 |
+  | bulk E_free | −0.49 | +0.007 |
+  | bulk P/ε₀ | −0.50 | +0.004 |
+  | H_ext slope (kcal/mol/ps) | −0.34 (tolpol 1e-9) | −0.04 (1e-10) |
+  | ms/step | 69.5 | **94.8** |
+
+  The bulk fields are 60–150 Å means: APPLE&P alone over its 3–175 ps
+  Poisson window, the term on over 13–23 ps.
+  - **With APPLE&P alone, the electrode charge and the electrolyte's
+    permanent-charge dipole grow together from the start**: about −0.05 e/ps
+    and +3 e·Å/ps, on the way to the −3 e plateau the 1 ns run reached.
+    **With the term on, neither grows.** Q_lower stays at −0.06 ± 0.03 e,
+    and M_z fluctuates around 0. This is the unpenalized charge-separation
+    mode of §4.32, and the term removes it.
+  - With the term on, the dipoles in the bulk feel the macroscopic field
+    (E_felt +0.006 against E_tot +0.003 V/Å). APPLE&P alone gives −0.69
+    against +0.016.
+  - The net ionic charge in each half fluctuates by ±1–3 e in both runs as
+    ions cross the mid-plane. So it is not the signal; Q and M_z are.
+  - **This run cannot measure ε∞.** At 0 V with the term on, there is no
+    bulk field to screen. So the ratios `felt_field` prints for it
+    (P/ε₀ / E_free = 0.60, "ε∞ ~ 1.59") are ratios of noise. The
+    screening in a field was checked in P7-2 (2 V: Poisson drop 1.9998 V,
+    ε∞ ≈ 2; §4.35). The 1 V / 2 V runs of P7-4 will give the time-averaged
+    value.
+  - Electrode against bulk potential at 0 V: −0.574 V for both electrodes
+    (13–23 ps). APPLE&P alone gave −0.744 V over the 1 ns `edl_v0_seg002`,
+    which is a different window, so this is not a comparison.
+  - **Conclusion: the ±3 e at 0 V in P6 was the artifact diagnosed in
+    §4.32.** The P6 0 V and 2 V equilibrations have to be redone with the
+    term on (P7-4).
+- **Timing at production settings** (RTX 5070 laptop, md-input3, 0.5 fs):
+  94.8 ms/step with 3.00 SCF products, +36 % over APPLE&P alone (69.5).
+  That is **52.7 h per ns** against 38.6. Colab L4 with the term on is not
+  measured yet (81 ms/step without it).
+
+### 4.35 Long-range dipole–dipole term, P7-2: unit checks (2026-11-24)
+- **Found and fixed: the taper.** See §4.33: T_LR now subtracts τ(r)·T_erf
+  for the listed pairs, in both the SCF factors and the force (with the
+  −u τ′ d/r term). The reference has the same option (`taper=`).
+- **`tests/check_dipole_lr.py`** (md-input3 slab, β 0.30, GPU, 134 s; all
+  pass):
+  - **Against the reference.** The engine's T_LR·μ is compared with
+    `dipole_lr` (taper-weighted) for two sets of dipoles:
+    - 300 random dipoles: the field differs by 2.8e-5 of the whole dipole
+      field (3.0e-4 of T_LR), the T_LR forces by 1.8e-3.
+    - 12 whole molecules (210 dipoles, 574 excluded pairs among them):
+      1.2e-5 of the field, forces 4.8e-3.
+    - These are the PME discretization error.
+  - **β-dependence.** The model itself moves with β (it drops T_erfc beyond
+    rc and blends across the taper): by 1.2e-4 of the field from 0.30 to
+    0.25, and by 3.7e-6 from 0.30 to 0.35. The engine follows it. What is
+    left is the PME error of the two β values: 2.3e-5 (0.25) and 9.3e-5
+    (0.35, the larger PME error there).
+  - **Symmetry.** T_LR, and the whole PCG operator, are symmetric to 1e-14.
+  - **Bulk md-input** (8,716 sites, 3D tinfoil, PME), term on against off:
+    - E_pol −7,049.65 → −7,047.28 kcal/mol (+2.37, +0.034 %);
+    - polarization forces differ by 0.022 kcal/mol/Å rms (1.1 % of their
+      rms), 0.52 at most;
+    - dipoles differ by 1.5 % rms.
+    - So the bulk model would change at the percent level in forces, which
+      is why it stays off by default there.
+- **`check_cpm_pol --dipole-lr on`** (md-input3, constant potential at 2 V;
+  all pass):
+  - The coupled solve equals the alternating one (|dq| 9e-10 e, |dμ| 1e-8).
+  - The dipole equation holds with an independently built field
+    (|α r| 2.8e-7).
+  - Forces equal −dW/dx by central differences, with the charges and
+    dipoles re-solved, to **1.1e-5** relative.
+  - The Poisson drop is 1.9998 V for 2 V applied. Leaving the dipoles out
+    of ρ gives 3.92 V, so the electronic screening is now a factor of about
+    2 (ε∞ ≈ 2).
+- **`check_polforce_fd --dipole-lr on`** (bulk md-input): forces equal
+  −dE_pol/dx to 4.7e-4 relative (absolute ≤ 3e-5 kcal/mol/Å). With the term
+  off the same check gives 8.5e-4, so this level is the tabulated erfc, not
+  the new term.
+- **Off is the old code.** With `--dipole-lr off`, the results are
+  bit-identical, on the CPU, to the pre-P7 `pme.py` and
+  `polarization_full.py`. Those files were rebuilt by removing the P7
+  additions (`tests/p7_rebuild_pre.py`, back to their old 407 and 199
+  lines). The comparison (`tests/p7_offparity_run.py`, log
+  `md-output/check_dipole_lr_offparity.txt`) covers the md-input3 plain SCF
+  and the coupled CPM solve at 2 V (charges, dipoles, energy, forces) and
+  bulk md-input.
+- **NVE at 2 V** (md-input3 from the 0 V restart: 2 ps NVT with a 1 ps ramp
+  and the term on, then NVE; 1 ps each, slope of TE):
+
+  | run | tolpol | TE slope, kcal/mol/ps | SCF products | ms/step |
+  |---|---|---|---|---|
+  | on | 1e-9 | +2.50, then +2.42 over the next ps | 2.37 | 88.5 |
+  | on | 1e-12 | **−0.02** | 4.00 | 105 |
+  | off (from the 2 V state) | 1e-9 | +0.33 | 2.6 | 69 |
+  | off | 1e-12 | +0.51 | 4.09 | 82 |
+
+  - With the term on, energy is conserved essentially exactly at 1e-12. At
+    1e-9 the drift comes from the SCF stop: the long-range coupling makes
+    the forces more sensitive to it, and smooth long-range residuals sum
+    coherently.
+  - **Driver default:** with `--dipole-lr on`, tolpol becomes 1e-12 unless
+    `--tolpol` is given, as for damped charges (P5). P7-3 measures 1e-10
+    and 1e-11 for a cheaper setting. (Superseded: since P7-3 the default
+    with the term on is 1e-10, §4.36.)
+  - The NVE Poisson drop is 2.0002 V for 2 V applied.
+
+### 4.34 Long-range dipole–dipole term, P7-1: the engine (2026-11-24)
+- **PME** (`forces/pme.py`, `make_recip_pme(..., dipole_beta=β)`).
+  - `spread_dipoles(st, μ)` puts Σ μ_i·∇θ_i on the grid, the B-spline form of
+    −μ·∇δ.
+  - `potential_grid_dip` applies a second influence array with the dipole β
+    on the same grid and FFTs.
+  - The field is the existing `field_from_grid`.
+- **Polarization** (`forces/polarization_full.py`, `dipole_lr=True`).
+  - `geometry` folds −τ T_erf into the listed pairs' factors inside rc
+    (`tfact += τ B1_erf`, `three_zf_l5 −= τ B2_erf`, with `_erf_kernels` in
+    cancellation-safe form; τ was added in P7-2). It also builds the
+    polarizable sites' PME stencils and the excluded-pair geometry once per
+    step.
+  - `lr_field(p, G)` is k-space + self (4β³/3√π) + planar (slab) on the
+    polarizable sites, minus T_erf over the excluded polarizable pairs. It
+    has 31,520 such pairs on md-input3: the `excl_set` pairs, which the
+    neighbour list leaves out.
+  - `scf` composes `lr_field` with any caller's `extra_op` (the CPM Schur
+    term). The plain, coupled and damped solves all get it, and the
+    operator stays symmetric (to 1e-15 on md-input3).
+  - `force_lr` is the exact gradient at fixed μ: closed-form erf pair forces
+    (listed and excluded), with the −u τ′ d/r term of the taper, and
+    jax.grad of the dipoles' k-space energy through the stencils.
+- **Driver.** `--dipole-lr auto|on|off`, `--dipole-beta`. A log line names
+  the model.
+  - It refuses the explicit-k pass, the Jacobi solver, a reaction field, and
+    polarizable electrode sites (their frozen–frozen pairs are not in the
+    neighbour list).
+- **The dipole β** (`tests/spot_dipole_lr_pme.py`: T_LR·μ against
+  `ewald2d_ref.dipole_lr`, 300 random dipoles on md-input3). The PME
+  difference relative to the T_LR field:
+
+  | β, grid, order | field rel rms | force rel rms |
+  |---|---|---|
+  | 0.35, 1.0 Å, 6 | 1.2e-3 | 2.7e-2 |
+  | 0.35, 0.7 Å, 6 | 1.5e-4 | 4.5e-3 |
+  | 0.35, 1.0 Å, 8 | 9.8e-5 | 2.2e-3 |
+  | 0.30, 1.0 Å, 6 | 2.9e-4 | 6.4e-3 |
+  | 0.25, 1.0 Å, 6 | 5.5e-5 | 1.3e-3 |
+
+  - The error falls with grid, order and β, so it is discretization, not a
+    bug. T_LR is a small part of the dipole field (rms 7e-4 against about
+    1e-2 e/Å² near neighbours).
+  - Relative to the whole dipole field, the PME error at β 0.30 is about
+    1.5e-5, and the cutoff remainder T_erfc(r ≥ 12 Å) is 1e-6 (P7-0). At
+    0.35 the PME error is 7e-5 and the remainder 1e-8. **Default 0.30.**
+  - The forces are exact gradients of the PME energy, so energy
+    conservation does not depend on this error.
+- **Smoke test** (md-input3 from `edl_v0_seg002_restart`, 0 V, polarizable,
+  slab dispersion, 200 steps NVT, β 0.35):
+  - Off: E_pol −28,363.58 kcal/mol and Q_lower −2.95 e, as in the 0 V run.
+  - On: E_pol −20,402.51 kcal/mol (+7,961), because the overpolarized
+    dipoles of §4.32 collapse. Q_lower changes sign within 10 fs: +0.83 e
+    at step 20, +1.00 e at step 200. That is the sign Q_upper = −M_perm/d_eff
+    predicts for the electrolyte's M_z ≈ +307 e·Å, which confirms the
+    diagnosis.
+  - H_ext is steady in both (±0.6 kcal/mol over 200 steps).
+  - 3.5 SCF products per step on, against 2.6 off (the state is far from
+    equilibrium).
+  - Speed: about 91 ms/step on, against 69–83 off, once warm. That is more
+    than the +10–25 % estimate; P7-3 measures it properly.
+
+### 4.33 Long-range dipole–dipole term, P7-0: the numpy reference (2026-11-24)
+- **Models (user decision).** Two polarizable models are kept, because bulk
+  and EDL are distinct systems. Both use APPLE&P's short range (Thole, 12 Å,
+  taper, exclusions):
+  - APPLE&P as validated, with real-space-only dipole–dipole: the bulk
+    default;
+  - APPLE&P + full dipole Ewald: the electrode (slab) default.
+- **The added term.**
+  - T_LR = T_kspace(β) + T_self + T_planar − Σ_(pairs r < rc) τ(r) T_erf(r),
+    with T_erf = T_bare − T_erfc(β).
+  - τ is APPLE&P's dipole–dipole taper (1 below rtaper, a cubic to 0 at
+    ro = rc; on md-input3 it runs over 11.5–12 Å).
+  - The erf part comes off every pair and image within rc, the excluded
+    pairs included.
+  - Inside rtaper the total is APPLE&P's T to round-off. Across the taper
+    region it goes over smoothly to T_erf. Beyond rc it is the bare tensor up
+    to T_erfc(r ≥ rc).
+  - **Why τ (P7-2, 2026-11-24).** With an unweighted erf subtraction, the
+    total would fall to 0 at rc with the APPLE&P taper and then jump to T_erf
+    just beyond it. That makes a hole in the interaction over 11.5–12 Å and
+    an energy jump of about the bare pair energy at rc.
+    `check_dipole_ewald_ref` measures it on a pair across rc: the jump is
+    1.0 of the bare pair energy unweighted, and 5e-8 weighted. The split
+    identity with the taper holds to 2e-15. Without a taper (τ = 1)
+    nothing changes.
+- **Reference** (`forces/ewald2d_ref.py`, Gaussian units).
+  - `dipole_B`: kernels B_0 = erfc(βr)/r and
+    B_l = [(2l−1)B_(l−1) + (2β²)^l e^(−β²r²)/(β√π)]/r².
+  - `dipole_real`, `dipole_recip`, `dipole_self`, `dipole_planar` are the
+    parts. `dipole_ewald` gives the slab (EW3DC) or 3D-tinfoil sum, and
+    `dipole_lr` gives T_LR.
+  - `dipole_direct_lateral`: the 2D sum done directly over lateral images,
+    with a continuum tail.
+- **Checks** (`gomd/tests/check_dipole_ewald_ref.py`, all pass):
+  - gradients by finite differences to 1e-10;
+  - β-independence to 1e-14 (slab and 3D);
+  - the slab sum against the direct 2D sum: 6e-9;
+  - the APPLE&P split identity to 6e-15.
+- **The dipole β.** The remainder T_erfc(r ≥ 12 Å) is 1e-4 of the field at
+  the charges' β = 0.23 and 1e-8 at β = 0.35, so the dipoles get their own
+  β ≈ 0.35.
+- **Physics.** Deep in a uniformly polarized cubic-lattice slab:
+  - the full sum gives the Lorentz field −(8π/3)P;
+  - APPLE&P's 12 Å sphere gives exactly 0, which is the §4.32 defect;
+  - APPLE&P + T_LR restores −(8π/3)P.
+
+### 4.32 The 2 V equilibration and the missing long-range dipole–dipole field (P6-3, 2026-11-24)
+- **The run.** `edl_v2_seg001` branches from the 0 V state at 1,003 ps,
+  ramps to 2 V over 10 ps, then runs 1 ns (2,000,000 steps, 68.3 ms/step on
+  the RTX 5070). Numerically it is clean:
+  - no missed pairs; neighbour list at 80 % of capacity;
+  - H_ext + W_psi drifts −312 kcal/mol/ns, the same as at 0 V
+    (−1.1e-4 kJ/mol/ps per atom);
+  - the Poisson drop is 1.998 V for 2 V applied.
+- **The electrode charge has not levelled off.** Q_lower goes from −3.56 e
+  after the ramp to −4.05 e at 1,753–2,003 ps, still moving −0.36 e/ns. The
+  0 V state holds −3.01 e.
+- **Finding.**
+  - In APPLE&P (the reference, the base Fortran `WMI-MD.f`, and GOMD), the
+    induced dipole–dipole interaction is real-space only: a 12 Å cutoff with
+    a taper. Charge–dipole goes through Ewald (`recipQmu`), and the planar
+    term holds the charges' M_z only (`recip_shared.py`).
+  - With tinfoil bulk boundaries that is the model. In the slab, a dipole
+    never feels the field of the bound charge −∇·P that the other dipoles
+    make, so the depolarization field −P/ε₀ of the laterally averaged mode
+    is missing.
+- **Evidence** (from each run's `_profiles.npz` and `_poisson.csv`;
+  `python -m gomd.tools.felt_field md-output/edl_v2_seg001` prints it):
+  - In 60–150 Å, the mean field the dipoles feel, Σμ_z/Σα, is −1.32 V/Å at
+    0 V and −1.55 V/Å at 2 V. The Poisson (total) field there is
+    +0.03 V/Å.
+  - The bound charge cancels the free charge (electrodes + permanent
+    charges) to ±10 % at every z: P/ε₀ = 1.03 E_free.
+  - The polarizability density gives χ′ = 4πΣα/V = 0.74, and the truncated
+    μμ sum adds +0.38 P/ε₀. So P/ε₀ = 0.74 E_free/(1 − 0.28) = 1.03 E_free.
+  - With the depolarization field included (−P/ε₀ + P/3ε₀), the same
+    numbers give P/ε₀ = 0.51 E_free, i.e. ε∞ ≈ 2.0, the expected value.
+- **Consequence.**
+  - The laterally averaged charge-separation mode costs no electrostatic
+    energy; it is marginally unstable (effective χ above 1). The ±5.3 e
+    ionic imbalance between the two halves of the cell is therefore not
+    penalized. It would relax within picoseconds with ε∞ ≈ 2.
+  - The 0 V electrode charge (±3 e) and the slow growth of Q at 0 V and 2 V
+    are probably artifacts. The EDL observables (σ, capacitance, profiles)
+    from these runs should not be used.
+- **Fix (proposed, not done).** Add the long-range dipole field:
+  - dipoles in the PME (k-space μμ, self term, Σμ_z in the planar term);
+  - minus the erf part for pairs within the cutoff, so the APPLE&P short
+    range is unchanged.
+  - Estimated cost: one more PME pass per SCF product, +15–25 % per step.
+
+### 4.31 Thole damping of lone-pair fields (`--lp-damping`, 2026-11-19)
+- **Why.** Lone-pair sites carry charge only: no polarizability and no
+  repulsion against anything. In the reference and the Fortran a pair with a
+  non-polarizable site gets the Thole constant c1 = 10⁶, i.e. no damping. So
+  a lone pair's field on a polarizable atom is bare Coulomb at any distance,
+  and the charge–induced-dipole attraction has no floor. On md-input3 a
+  Zn²⁺ drives a TFSI⁻ nitrogen lone pair onto a sulfonyl O of the same ion
+  every ~4–11 ps (§4.30), and the run blows up.
+- **What.** The field at polarizable site i from a lone-pair charge q_j
+  becomes q_j r_ij λ₃/r³, with λ₃ = 1 − exp(−c r³) and c = a/α_i. It
+  falls to q c r as r → 0, so it is bounded.
+- **The constant a** (`--lp-damping-a`). The default is 2.5, the user's
+  choice (2026-11-19) after this comparison at the md-input3 start
+  configuration:
+
+  | a | E_pol change | lone-pair field reduction at 1.0 / 1.4 / 2.0 Å (H, α 0.35; O, α 1.0) |
+  |---|---|---|
+  | 0.2 (the dipole–dipole value) | +1,356 kcal/mol (9 %) | H 57 / 21 / 1 %; O 82 / 58 / 20 % |
+  | 1.0 | +24 | H 5.7 / 0 / 0 %; O 37 / 6.4 / 0 % |
+  | 2.5 | **+0.21** | H 0.1 / 0 / 0 %; O 8.2 / 0.1 / 0 % |
+
+  With a = 2.5 the damping acts only below about 1.2 Å, where nothing sits
+  in normal configurations, and the largest field a lone pair can put on an
+  O is about 0.2 e/Å². Both a = 0.2 and a = 2.5 carry the reproduced
+  collapse (a rerun from 1 ps before it) through without a blow-up.
+- **How** (`polarization_full.make_polarization_parts(lp_damping=True)`):
+  - The bare field is untouched. A correction −(bare field)·exp(−c r³) is
+    added over the listed (lone pair, polarizable) pairs within 6 Å (weight
+    1; 1-4 pairs weight −redQ, matching their scaled field; md-input3 has
+    none). Excluded pairs carry no field and get none.
+  - The pairs are compacted from the neighbor list once per evaluation;
+    capacity `lp_pair_capacity` is the start count +30 %. The step reports
+    the count (`nlp`) and the driver stops on overflow.
+  - The force is `jax.grad` of μ·correction at fixed μ, so it stays the
+    exact gradient. The field change enters the SCF, the energy and every
+    path (bulk, coupled and damped constant potential).
+- **Defaults.** On in the driver (`--lp-damping on`); `--reference-parity`
+  turns it off. The library default is off, so the reference comparisons
+  (self-test, P2–P5 checks) still test the reference force field.
+- It is a change to the force field that the user chose, not a numerical
+  fix. With a = 2.5 the change is confined to configurations that the
+  undamped model cannot survive.
+- **Validation** (`gomd/tests/check_lp_damping.py`; md-input3, a = 0.2 in
+  checks 1–3; all pass):
+  1. the correction equals a direct numpy sum over the 180,464 (lone pair,
+     polarizable) pairs within 6 Å to 1e-14;
+  2. lp_damping off is the reference field to round-off; the a table above;
+  3. forces = −dE/dx with the dipoles re-solved, on a TFSI N, a DME ether O
+     (both lone-pair parents) and an H 1.29 Å from a lone pair: 6e-5
+     relative, the resolution of this difference quotient. The damping
+     term alone at fixed dipoles matches finite differences to 2e-8;
+  4. the damped field of a −0.179 e lone pair on an α = 1.0 site stays
+     below 0.04 e/Å² for a = 0.2 as r → 0 (bare: 72 e/Å² at 0.05 Å).
+- **MD with a = 2.5:**
+  - **md-input3 at production settings:** polarizable, 2 V constant
+    potential, dispersion on, NVT 300 K, 20 ps in two restart segments. The
+    undamped model blew up at 4 and 11 ps; this run had no event in 40,000
+    steps.
+    - T was 300 ± 4 K and H_ext drifted −1.5e-4 kcal/mol/step, with 2.6
+      PCG products per step.
+    - The Poisson drop is 1.999 V at 2 V.
+    - It cost 69.5 ms/step (64 without damping and dispersion).
+    - The electrode charge is still rising after 20 ps (Q −1.72 e, sd 0.52,
+      block error 0.25). The double layer needs the planned 1 ns of
+      equilibration; the fluctuation capacitance of this window is drift,
+      not a result.
+  - **bulk md-input NVE** (2,000 steps, tolpol 1e-8): drift −2.0e-4
+    kcal/mol/step against −1.8e-4 undamped, 24.2 ms/step.
+
+### 4.30 Production outputs for electrode runs (P6-0, 2026-11-19)
+- **Species** (`species.py`). Molecules are the connected components of the
+  bond graph; lone-pair sites join their parent atom's molecule; frozen
+  electrode sites are left out. A species is the set of molecules with the
+  same element counts and net charge, named by an alias where there is one
+  (Zn2+, OTf-, TFSI-, Pyr14+, DME, Li+, FSI-, …), else by Hill formula and
+  charge.
+- **Density profiles.** These come on the same samples and z grid as the
+  Poisson profile (`--poisson-every`, `--poisson-bin`): the step adds, with
+  linear assignment,
+  - the site count of every force-field atom type (lone-pair types
+    included), and
+  - the molecular centre of mass of every species (z only: the slab does not
+    wrap in z).
+
+  `<out>_density.csv` holds number densities per Å³; multiply by 1660.539
+  for mol/L.
+- **Raw sums for segments** (`profiles_io.py`). `<out>_profiles.npz` holds
+  the accumulators (charge, μ_z, electrode charges, site and molecule
+  counts, sample count) with the grid, the electrode layers and the
+  sampling window on the run clock. It is written at every restart and at
+  the end. The Poisson and density CSVs are computed from it. The log adds
+  the potential drops at each interface against the bulk (the middle 20 Å
+  of the gap).
+- **Run clock.** The driver reads `Time = … picoseconds` from the input
+  `coords.inp`; a restart directory carries its time. The `time_ps` column
+  of `<out>_charges.csv` and the sampling window continue across segments.
+- **Trajectory** (`--traj-every N`, `io/trajectory.py`):
+  - `<out>_traj.dcd` is CHARMM/NAMD DCD: all sites as float32, an
+    orthorhombic unit cell per frame, the time step in AKMA units. The frame
+    count is rewritten after every frame, so a run that stops early leaves a
+    readable file.
+  - `<out>_traj.pdb` is the topology: residue names ZN, OTF, TFSI, PYR,
+    DME, GRA for the electrodes; residue number = molecule; lone-pair sites
+    have no element.
+  - Frames are taken at steps N, 2N, … of each segment (no step-0 frame), so
+    segments join without duplicates. Each frame is 0.21 MB; one per ps is
+    0.2 GB/ns.
+  - `read_dcd` reads them back. VMD and MDAnalysis read the format, but
+    neither is installed here to cross-check.
+- **Merging segments** (`python -m gomd.tools.merge_segments SEG1 SEG2 …
+  --out PREFIX [--skip-ps T] [--blocks 5] [--temp 300] [--dcd]`). Each
+  segment counts up to its last saved state (the time of its `_profiles.npz`):
+  a segment whose session died continues from that restart, so its later
+  output is an abandoned branch and is dropped. The tool writes
+  - the joined charges, profile sums, Poisson and density CSVs and DCD;
+  - a summary: mean and sd of Q per electrode and layer with block errors;
+    σ in μC/cm²; integral capacitance σ/ΔV of the cell; differential
+    capacitance ⟨δQ²⟩/(k_B T A); the Poisson drops across the cell and per
+    interface; and the per-interface capacitances σ/|drop|.
+- **Validation** (`gomd/tests/check_outputs_p6.py`, md-input3; all pass):
+  1. species: 480 DME, 40 Zn2+, 80 OTf-, 80 Pyr14+, 80 TFSI-. All 13,960
+     mobile sites (2,000 lone pairs) are in 760 molecules, net charges are
+     integral and the cell is neutral;
+  2. DCD round trip: frames bit for bit, cell and header back. PDB
+     coordinates, residue name and element are in their columns;
+  3. the scan's site and centre-of-mass histograms after one step equal a
+     direct numpy histogram to 2e-12;
+  4. two segments' sums add exactly and give the same profiles.
+- **Smoke test through the driver** (polarizable, 2 V, NVT, two 100 fs
+  segments, the second from the first's restart, then `merge_segments
+  --dcd`):
+  - the clock runs 3.000 → 3.100 → 3.200 ps;
+  - the boundary row is dropped (21 + 20 charge rows); 8 DCD frames;
+  - drop across the cell 1.9998 V.
+- **Force-field note:** in md-input3 the type `Zn 1` has mass 55.845 amu,
+  iron's (Zn is 65.38). The species code names single-atom ions by their
+  label and warns. Equilibrium averages do not depend on masses; Zn²⁺
+  dynamics do.
+- **Blow-up guard** (driver). The run stops with exit code 2 and writes no
+  restart over the last good one when:
+  - the SCF hits `--scf-max-iter` (opt out: `--continue-on-scf-cap`); or
+  - a site moves more than the skin between neighbor-list builds.
+
+  Before this, a blown-up run only warned, wrote a broken restart and kept
+  averaging.
+- **Force-field instability found by the 20 ps NVT check** (md-input3,
+  2 V, polarizable). It happens every ~4–11 ps:
+  - A Zn²⁺ bound to a TFSI⁻ sulfonyl O pulls that TFSI's nitrogen lone
+    pair (charge only, 1.4 Å from N), opening S–N–S from 108° to 147°.
+  - The lone pair then collapses onto the Zn-bound O of its own molecule
+    (1.2 → 0.16 Å in 200 steps, the last four e-folding).
+  - A lone pair is non-polarizable, so its field on a polarizable site is
+    undamped (Thole c1 = 10⁶), and nothing repels it. The charge–induced-
+    dipole attraction has no floor.
+  - GOMD, the Python reference and the Fortran treat these pairs
+    identically, so this is the model, not the engine. Production waits for
+    the user's choice of remedy (PROJECT_STATUS 1b, P6).
+
+### 4.29 Damped electrode charges and slab dispersion (P5, 2026-11-19)
+- **Damped charges** (`--cpm-rate r`, default 1 = the exact solve). This is the
+  old Fortran code's scheme, as the user described it: each step the charges
+  move a fraction r of the way to the constant-potential charges.
+  - Classical: q ← q_prev + r (q* − q_prev), q* the P2 solution at the new
+    positions.
+  - Polarizable (`cpm.damped_solve`): the target is the constant-potential
+    solution at the predicted dipoles, q* = q₀ + Ã⁻¹Cᵀμ_pred. After the
+    update the dipoles are solved at the fixed new charges (plain PCG with
+    the field C q added, no Schur term), so the dipoles always sit at their
+    minimum for the charges the forces use.
+  - Step 0 uses the exact solve. The previous charges travel in the scan
+    carry (`init_carry(q_e=...)`).
+  - The electrode potentials then lag Ψ. The step reports dV_el, the actual
+    potential difference between the electrodes (mean site potential, upper
+    minus lower), and the rms spread of the site potentials around each
+    electrode's mean. Both go to the log and to `<out>_charges.csv`.
+  - Each update moves the charges off the minimum, so TE changes by the work
+    of the update. The step logs
+    dW_q = Δq·[A q_mid + ½(φ_ext,n + φ_ext,n−1) − sΨ],
+    where φ_ext = b + φ_μ is the potential at the electrode sites from
+    everything except the electrode charges (force-field charges and
+    dipoles). The previous step's value travels in the carry.
+    - At fixed positions this is the exact energy change, by the trapezoid
+      rule on an energy quadratic in q. The dipoles' response to Δq enters
+      through φ_μ at both ends.
+    - In MD, averaging φ_ext over the two steps also adds velocity Verlet's
+      cross term ½(F(q_n) − F(q_{n−1}))·ΔR: the drift into R_n ran with
+      q_{n−1}, but the second half-kick uses forces at q_n.
+    - The first version used φ_ext at q_n only. It missed both parts:
+      6.3 % of the work at fixed positions with dipoles, and a systematic
+      drift of TE − W_q in MD of 15–40 % of W_q (+0.3 kcal/mol in 400 steps
+      classical, +0.8 polarizable).
+    - The driver sums W_q and logs `TE-W_q` (with a ramp, `TE+W_psi-W_q`),
+      which stays conserved.
+- **Slab dispersion** (`--slab-dispersion`, `--disp-bin` 0.05 Å;
+  `forces/slab_dispersion.py`). This is the long-range −C/r⁶ correction for
+  a laterally uniform slab.
+  - E_disp = (1/2A) Σ_ij C_ij u(z_i − z_j), with u(Δ) = −(π/2)/max(Δ², rc²)².
+    This is the tail energy of Janeček (2006) and of WMI-MD's `surftrunc`.
+  - C₆ comes per vdW type pair from the force field; lone-pair types have
+    none.
+  - Each step it is evaluated on a 0.05 Å z grid: linear assignment per type,
+    a zero-padded FFT convolution, no z images. The force is `jax.grad` of
+    that energy.
+  - Two deliberate differences from `surftrunc`. `surftrunc` freezes the
+    density for 50 ps, so the energy steps at every refresh; here the density
+    follows the sites. `surftrunc`'s force from layers within rc is the sum of
+    the pair forces beyond rc, −2πCnΔ/rc⁶, which is not the gradient of its
+    energy. In a laterally uniform system the truncated pair energy already
+    carries the matching boundary term (the cutoff sphere moves with the
+    site), so the consistent correction force is −dE/dz: zero from layers
+    within rc. The two forces differ by an rms of 1.4e-3 kcal/mol/Å on
+    `md-input3` (max 0.015).
+  - Only the tail beyond rc is corrected: not the taper region, not the r⁻¹²
+    term. That matches `surftrunc`.
+  - In the run4-resize input it was off: `lprofile`, the 4th flag of
+    `mdrun.params` line 1, is `.false.`.
+- **Validation** (`gomd/tests/check_cpm_p5.py`; `md-input3`, 2 V, rate 0.3,
+  tolpol 1e-12; 13/13 pass):
+  1. the exact solution is a fixed point of the damped update. Classical and
+     polarizable both give the same charges back (8e-17 e), the same energy,
+     forces to 2e-13 and dipoles unchanged, with zero update work, dV_el =
+     2.00000000 V and a site spread of 1e-12 mV;
+  2. logged update work = W(q_new) − W(q_prev) at fixed positions, for a
+     2.3e-3 e update off the minimum, given the previous state's φ_ext.
+     Classical: 1.4e-12 relative. Polarizable: 2.3e-10. With the new dipole
+     potential at both ends the polarizable error is 6.3e-2: the dipoles'
+     response is that large a share of the work;
+  3. classical NVE at rate 0.3, 200 steps: TE − W_q stays flat (drift of the
+     40-step means +0.16 against W_q −0.78 kcal/mol). The electrodes lag dV
+     by up to 47 mV, with a site spread up to 4 mV;
+  4. C₆ per vdW type pair equals the splines' C for all 729 charge-type
+     pairs;
+  5. grid E_disp = the direct O(N²) sum over all sites: −397.6144 vs
+     −397.6131 kcal/mol (3e-6);
+  6. force = −dE/dz by central differences to 3.5e-5 relative, and the
+     lateral components are zero;
+  7. `surftrunc` (3,600 slices) gives the same tail energy, −397.712
+     kcal/mol (+0.025 %). Its force differs from the exact gradient by an
+     rms of 1.4e-3 kcal/mol/Å (max 0.015; 3.6e-3 within 6 Å of the
+     electrode), against an exact-gradient rms of 8e-4.
+- **Speed** (alternated in one process, RTX 5070, ms/step):
+
+  | run | exact solve | rate 0.3 |
+  |---|---|---|
+  | classical | 15.6 | 16.2 |
+  | classical + `--slab-dispersion` | 16.0 | |
+  | polarizable | 65.2 | 60.2 at tolpol 1e-9; 69 at the 1e-12 it needs |
+
+  Damped charges are not faster with dipoles. The Schur applications they
+  avoid cost about what the extra C and Cᵀ passes add, and energy
+  conservation needs the tighter SCF tolerance. They are there to reproduce
+  the old scheme, not to save time.
+- **MD** (`md-input3`, 2 V, NVE, rate 0.3, 1,000 steps; linear fits over
+  100 samples, kcal/mol per 1,000 steps):
+
+  | run | W_q | TE − W_q |
+  |---|---|---|
+  | classical | −3.50 | −0.03 ± 0.46 |
+  | polarizable, tolpol 1e-9, predicted SCF start | −4.28 | **+1.38 ± 0.17** |
+  | polarizable, tolpol 1e-12, predicted start (4.0 products/step, 69 ms/step) | −4.28 | +0.08 ± 0.17 |
+  | polarizable, tolpol 1e-9, cold start (7.1 products/step, 93 ms/step) | −4.37 | +0.08 ± 0.17 |
+  | polarizable, exact solve (reference): TE | | −0.16 ± 0.17 |
+
+  - Damped charges jump the SCF right-hand side by C Δq every step. A
+    predicted start converged only to 1e-9 then leaves a dipole error that
+    correlates with the motion, and its first-order force error does net
+    work. The exact mode is immune, because charges and dipoles are
+    converged together.
+  - So with `--cpm-rate < 1 --polarizable` and no `--tolpol`, the driver
+    uses 1e-12 (it says so in the log). An explicit looser `--tolpol` gets a
+    warning.
+  - The electrodes lag: the mean dV_el is 1.9960 V polarizable and 1.9971 V
+    classical, and the rms spread of the site potentials is about 3–4 mV.
+    The time-averaged Poisson drop agrees (1.9957 and 1.9971 V).
+  - TE itself falls by the work of the damping: the lagging charges
+    dissipate energy, which an NVT thermostat would replace.
+- **Step-by-step energy decomposition** (scratch diagnostic, 100 steps,
+  rate 0.3). For each step it computes the exact jump of the charge update
+  (dipoles re-solved at q_{n−1}) and the exact Verlet cross term, from forces
+  at q_{n−1}:
+  - classical: logged W_q = Σ(J + c) to 4.9e-7 kcal/mol rms per step;
+  - polarizable: 1.5 % (−0.411 vs −0.405 over 100 steps; 3.3e-4 rms per
+    step). The dipoles' response at the mixed states (R_n, q_{n−1}) and
+    (R_{n−1}, q_n) enters only at second order.
+
+### 4.28 Constant potential in production runs (P4, 2026-11-19)
+- **Voltage ramp** (`--cpm-ramp PS`). The electrode potentials are s(n)·Ψ,
+  with s(n) = min(1, n·dt / t_ramp) at MD step n. s = 0 at the step-0 force
+  call, so a run starts from the uncharged capacitor (charges induced by the
+  electrolyte only) and the double layer builds over the ramp instead of the
+  electrode charges jumping at step 1. `cpm.solve`, `charge_terms` and
+  `coupled_solve` take the scale; the MD step derives it from `S['step']`.
+  - The ramp counts from step 0 of this run. Leave it off when continuing
+    from a restart that already reached the full potential.
+  - While s changes, the Hamiltonian depends on time and TE is not conserved:
+    the source does work. At fixed positions, dW/ds = −Ψ_full·q (W =
+    min over q, μ of U − sΨ·q; envelope theorem). The driver integrates
+    W_psi = ∫ Ψ_full·q ds by the trapezoid rule over every step and logs
+    `dV`, `W_psi` and `TE+W_psi` (NVE) or `H_ext+W` (NVT). That sum is the
+    conserved quantity through the ramp and after it.
+- **Electrode charge file** (`--charge-every N`, default 10):
+  `<out>_charges.csv` with step, time, the applied ΔV, Q_lower, Q_upper and
+  the charge of every electrode layer, numbered bottom to top in each
+  electrode (the header line gives each layer's z). The layer sums come from
+  the step (`make_md_step(cpm_layer_id=...)`), so they cost nothing extra.
+- **Time-averaged Poisson profile** (`--poisson-every N`, default 10;
+  `--poisson-start`, default the end of the ramp; `--poisson-bin`, 0.1 Å).
+  - Inside the scan (`make_md_step(poisson=...)`, carry `pois`), every N-th
+    step adds the point charges and the induced μ_z per z bin, and the
+    electrode charges per site.
+  - Point charges and dipoles are assigned to the two nearest bin centres
+    linearly (cloud-in-cell). Nearest-bin assignment moves each charge by up
+    to dz/2, which shifts the potential drop: on `md-input3` it read 1.984 V
+    at 2 V (−0.8 %).
+  - `poisson.profile_binned` turns the sums into ρ(z) (mobile, electrode
+    Gaussian marginals, bound −dP_z/dz), E(z) and Ψ(z). The driver writes
+    `<out>_poisson.csv` at the end and at every restart, and logs the drop
+    between the electrode interiors (all layers but the one facing the
+    electrolyte) against ΔV.
+- **Speed of the coupled solve.** Measured in one process, alternating
+  100-step NVE chunks (`md-input3`, polarizable, 2 V, tolpol 1e-9), and per
+  operator inside a 20-iteration `fori_loop`, which removes the ~1.3 ms
+  launch floor a standalone call shows:
+
+  | | before P4 | P4 |
+  |---|---|---|
+  | one Schur application C Ã⁻¹ Cᵀ μ | 6.2 ms | 3.1 ms |
+  | real-space part of one C q | 1.43 ms | 0.18 ms |
+  | MD, coupled constant potential | 69.3 ms/step | **63.8 ms/step** |
+  | MD, polarizable with fixed electrode charges (reference) | 44.2 | 44.1 |
+
+  - The gain is the padding. The electrode–electrolyte pair list has 30 %
+    spare slots, and they all pointed at atom 0 and electrode site 0, so
+    every scatter over the pairs (C q, its transpose, b, the charge forces)
+    piled ~200 k zeros into one row. Unused slots now hold out-of-range
+    indices, and the gathers whose transposes are scatters use
+    `mode='fill'`, so the scatters drop them. This is the same fix as for the
+    bulk pair kernels (2026-11-17, 46.2 → 32.9 ms/step).
+  - The k-space part of C now spreads only the electrode charges, whose
+    B-spline stencils are built once (the electrodes are frozen), and
+    interpolates the field only at the 11,960 polarizable sites, whose
+    stencils are built once per step (`cpm.prep_coupling`, `pme.stencil /
+    spread / potential_grid / field_from_grid`). It equals the full pass to
+    3e-17 relative, and Cᵀ to 2e-16. It makes one Schur application 20 %
+    cheaper in a loop, but the MD step does not get measurably faster (64.0
+    vs 63.8 ms/step). `cpm.cfield_full` keeps the full-pass form for the
+    checks.
+  - What remains (~20 ms/step over fixed charges): about 3.6 Schur
+    applications per step (2.6 PCG products + the initial residual), C q₀
+    for the right-hand side, the final Cᵀμ, the stencils and the real-space
+    electrode–dipole force. Every one of them is needed for the solve to be
+    the exact minimum that the Hellmann–Feynman forces assume.
+- **Validation** (`gomd/tests/check_cpm_p4.py`; `md-input3`, polarizable,
+  2 V, tolpol 1e-12, coupled solve):
+  1. the restricted coupling equals the full PME pass: C q to 5e-15 and Cᵀμ
+     to 3e-15 relative; the step energy is identical, forces agree to 3e-13
+     kcal/mol/Å and charges to 3e-16 e;
+  2. dW/ds = −Ψ_full·q(s) at fixed positions, by central differences in s
+     (charges and dipoles re-solved), to 4.6e-7 relative at s = 0.25 and
+     0.75: the identity behind W_psi;
+  3. the layer charges add up to the electrode totals (2e-16 e);
+  4. the scan's Poisson accumulator after one step gives the same Ψ(z) as
+     `poisson.profile` on that configuration, to 1.5e-13 V over 2,050 bins;
+  5. NVE through a 0 → 2 V ramp over 40 steps (80 steps in all): TE falls by
+     10.26 kcal/mol (20-step means at the start and end), W_psi = 11.46, and
+     TE + W_psi moves by +0.02. Step to step it spreads 1.94 kcal/mol, the
+     same as TE alone after the ramp.
+  - Linear assignment also tightened the P2/P3 Poisson checks (one
+    configuration, 2 V): 1.9999 V (was 2.0033) and, with dipoles, 1.9997 V
+    (was 2.0031).
+- **MD** (`md-input3`, classical, 2 V, NVE, 0.1 ps ramp in a 0.2 ps run,
+  nearest-bin Poisson assignment):
+  - TE falls by 6.7 kcal/mol over the ramp; the source does
+    W_psi = 6.06 kcal/mol; TE + W_psi stays within ±0.8 kcal/mol, the band of
+    the run without a ramp;
+  - the electrode charges grow from ±0.045 e (step 0, Ψ = 0) to ±0.20 e at
+    the end of the ramp;
+  - almost all the charge sits on the layer facing the electrolyte (−0.233 e
+    of −0.221 e on the lower electrode, with +0.012 e on the next layer);
+  - 16.0 ms/step, the same as without the P4 output.
+- **MD** (`md-input3`, polarizable, coupled, 2 V, NVE, 0.05 ps ramp in a
+  0.2 ps run, `main_scan`, linear Poisson assignment):
+  - TE + W_psi stays within 3631.2–3632.6 kcal/mol through and after the
+    ramp, while TE falls by about 10 and W_psi reaches 11.98;
+  - the electrode charges grow from ±0.042 e to ±0.42–0.49 e;
+  - the time-averaged Poisson drop over 61 samples after the ramp is
+    1.9998 V at 2 V (−0.01 %);
+  - 2.63 PCG products per step; 63.4–64.8 ms/step once the GPU left its slow
+    clock state (113 ms/step for the first 160 steps).
+
+### 4.27 Constant potential with induced dipoles (P3, 2026-11-19)
+- **One energy:**
+  W(q, μ) = W_P2(q) + ½ μ·(α⁻¹ − arf − T)·μ − μ·(E_ff + C q)
+  is minimised jointly in q and μ, at fixed total electrode charge.
+  - C q is the field of the electrode charges at every site:
+    - the PME pass with q on the electrode sites (k-space + planar);
+    - the real-space Gaussian part −q v′(r) r̂ over the electrode–electrolyte
+      pairs, with v = [erfc(αr) − erfc(ηr)]/r and no Thole damping.
+  - Cᵀμ, the potential at the electrode sites from the dipoles, is `jax.vjp`
+    of the same map. So the two directions are exact transposes and the
+    coupled matrix stays symmetric. This is the consistency that two
+    separately written forces, as in OpenMM's AMOEBA with constant
+    potential, do not have.
+- **Solve** (`cpm.coupled_solve`). q is eliminated exactly:
+  - q(μ) = q₀ + Ã⁻¹Cᵀμ, with q₀ the P2 charges (μ = 0) and Ã⁻¹ the inverse
+    on the fixed-charge subspace;
+  - PCG solves (α⁻¹ − arf − T − C Ã⁻¹ Cᵀ) μ = E_ff + C q₀, through
+    `solve_scf_pcg(extra_op=...)`. Every product applies the Schur term
+    with one C and one Cᵀ;
+  - the energy is −½ COULOMB (E_tot·μ + μ·r), with E_tot·μ =
+    E_rhs·μ + dq·Cᵀμ;
+  - the ASPC predictor warm-starts μ as before.
+- **Forces** (Hellmann–Feynman at fixed q, μ):
+  - the P2 charge forces with the final q;
+  - the usual dipole forces on the k-space tables built with all charges
+    (`qmu_grad` with the electrode charges included);
+  - −COULOMB ∇ of the real-space electrode–dipole energy
+    (`edip_energy_real`, by `jax.grad`).
+- **Driver:** `main_scan --polarizable --cpm-dv V` (PCG required).
+  `make_md_step(pol_parts=...)` routes the polarizable term through the
+  coupled solve.
+- **Validation** (`gomd/tests/check_cpm_pol.py`; `md-input3`, 2 V,
+  tolpol 1e-12; all pass):
+  1. coupled solve = an alternating solve (dipoles at fixed q, then q at
+     fixed dipoles): charges to 5e-9 e, dipoles to 1.3e-6 e Å, the tolpol
+     level. That takes 11 PCG products, against 57 full alternations.
+  2. the dipole equation holds against a field rebuilt without the coupling
+     operator (fresh PME with the final charges + numpy Gaussian field):
+     max |α(E_tot − Aμ)| 5.8e-7.
+  3. forces = −dW/dx by central differences with q and μ re-solved at every
+     displacement, to 1.1e-5 relative. Checked on atoms 2 Å from the
+     electrode and 66 Å away.
+  4. Poisson profile with the dipoles' bound charge: a 1.9997 V drop at 2 V
+     (−0.01 %; 2.0031 V with the nearest-bin assignment used before P4).
+     Without the dipoles in ρ it would be 6.76 V, so Cᵀ carries
+     the physics.
+  - The default pair kernel sums its energy over 7.7 M pairs in fp32: the
+    energy moves in about 5e-4 kcal/mol steps, too coarse for central
+    differences at 1e-4 Å, though its forces equal the fp64 ones. The check
+    therefore uses the fp64 kernel. Per term, all fp64 classical pieces pass
+    finite differences on `md-input3` to ≤1.2e-6.
+- **MD** (`md-input3`, polarizable, 2 V, NVE, 200 fs, tolpol 1e-9):
+  - TE stays within ±0.9 kcal/mol with no drift, the same band as without
+    electrodes;
+  - 2.60 PCG products per step, against 2.38 without electrodes;
+  - electrode charges ±0.43–0.51 e, against ±0.21 e for the non-polarizable
+    electrolyte and ±0.45 e at step 0;
+  - about 69 ms/step at P3, against 44 without constant potential; 64
+    ms/step since P4 (§4.28).
+
+### 4.26 `cpm.py` — constant-potential electrodes (P2, 2026-11-18)
+- **Model** (Siepmann & Sprik 1995; Reed, Lanning & Madden 2007): every
+  electrode site carries a Gaussian charge q (η = 1.979 Å⁻¹ by default,
+  `--electrode-eta`). Each step the charges minimise U − Ψ·q at a fixed total
+  (the cell is neutral), so the potential dU/dq at every site of an electrode
+  equals its Ψ. The charges are solved exactly each step; there is no lag.
+- **Setup:** `make_cpm`.
+  - A, the electrode–electrode matrix, is built once from three parts:
+    - real-space Gaussian–Gaussian pairs, [erf(ηr/√2) − erf(αr)]/r within
+      r_c;
+    - the self terms, 2(η/√(2π) − α/√π);
+    - the k-space (+ planar) response of the very PME pass the dynamics
+      uses, from unit charges vmapped in batches. That keeps the solve
+      exactly consistent with the forces.
+  - A is factored by Cholesky; A⁻¹ and A⁻¹1 are kept (3,584 sites:
+    103 MB, about 6 s).
+- **Per step** (`make_md_step(cpm=...)`; `--kspace pme` is required):
+  1. b = the PME potential of the force-field charges at the electrode sites
+     (the electrodes are at zero there), plus the real-space
+     electrode–electrolyte part [erfc(αr) − erfc(ηr)]/r over the
+     electrode–electrolyte pairs, compacted from the neighbor list each
+     step.
+  2. q = A⁻¹(Ψ − b) − A⁻¹1·(1ᵀA⁻¹(Ψ − b) − Q)/(1ᵀA⁻¹1).
+  3. A second PME pass with all charges, plus the real-space
+     electrode–electrolyte term, ½ qᵀA_real q and −Ψ·q.
+  - Forces are Hellmann–Feynman (Coulomb at fixed q). The reported PE is
+    U − Ψ·q, the conserved quantity.
+- **Driver:**
+  - `main_scan --cpm-dv V` sets Ψ_upper − Ψ_lower. The lower electrode is at
+    −dV/2 and the upper at +dV/2, or `--cpm-psi-lower` sets the lower one.
+  - Needs the electrodes and `--slab-height`. Refused with `--polarizable`
+    until P3. (Lifted in P3, §4.27. The current driver also needs PME and,
+    with induced dipoles, the PCG solver.)
+  - The log adds Q_lower / Q_upper columns. Overflowing electrode–electrolyte
+    pairs stop the run.
+- **Units:** Ψ is converted with 23.0605 kcal/mol/e per V. APPLE&P's Coulomb
+  constant is 332.08, against CODATA's 332.0637, so the model's volt is
+  5.1e-5 off the physical one. Compare potentials in model units.
+- **`gomd/poisson.py`:** the laterally averaged ρ(z) is built from three
+  parts: binned point charges, the 1D marginals of the electrode Gaussians,
+  and −dP_z/dz from induced dipoles. Integrating with zero field below the
+  stack gives Ψ(z) in V.
+- **Validation** (`gomd/tests/check_cpm.py`, all pass):
+  1. charges solved on the GPU, potentials evaluated by the exact 2D Ewald
+     reference: φ − Ψ is the same on every electrode site to 5.6e-9 V
+     (small cell, 144 Gaussian sites and 12 points);
+  2. gauge: (−½, +½) V and (0, 1) V give the same charges to 4e-16 e;
+  3. forces on the electrolyte at the solved charges = reference to
+     7.5e-6 kcal/mol/Å;
+  4. finite differences of W = U − Ψ·q, with the charges re-solved at every
+     displacement = the Hellmann–Feynman force to 6e-8 kcal/mol/Å;
+  5. `md-input3` empty capacitor at 1 V: Q = 0.059559 e against A·ΔV/(4πd) =
+     0.059371 e (+0.32 %; Reed et al. +0.18 %). The inner layer carries
+     105.2 % of the electrode charge; the layers behind it alternate
+     −5.5 %, +0.29 %, −0.01 %, the metallic screening pattern of Siepmann &
+     Sprik's Table II;
+  6. a +1 e charge at z = d/4 between grounded electrodes induces
+     −0.7508 / −0.2492 e (images: −0.75 / −0.25); at d/2, −0.5000 / −0.5000;
+  7. Poisson profile of one `md-input3` configuration at 2 V: a 1.9999 V
+     drop between the electrode interiors (−0.00 %; 2.0033 V with the
+     nearest-bin assignment used before P4), flat to 0.2 mV inside
+     each electrode.
+- **MD** (`md-input3`, classical APPLE&P, slab 205 Å, PME, ΔV 2 V, NVE,
+  200 fs):
+  - U − Ψ·q + KE stays within ±0.8 kcal/mol with no drift.
+  - The electrode charges grow from ±0.164 e to about ±0.23 e as the double
+    layer forms; the empty capacitor would hold ±0.119 e.
+  - 15.7 ms/step on the RTX 5070, against 16.4 ms/step for the same run
+    without constant potential. The second PME pass, the
+    electrode–electrolyte pairs and the 3,584² matvec cost nothing
+    measurable, within the GPU's clock noise.
+
+### 4.25 `forces/pme.py` — smooth particle-mesh Ewald (2026-11-18)
+- **What:** `make_recip_pme(box, q, alpha, spacing=1.0, order=6, slab)` is
+  SPME (Essmann et al. 1995) with the same interface as
+  `recip_shared.make_recip`, so the classical force, the SCF field and the
+  charge–dipole force use it unchanged. `rt` also carries `phi`, the
+  reciprocal (+ planar) potential at each site, and the charges can be
+  passed per call; both are for the constant-potential electrodes.
+- **How:**
+  - Cardinal B-spline spreading, FFT convolution with B(m)·C(m), and
+    interpolation of φ and E.
+  - force = q E, which is exactly −∂E/∂x of the SPME energy.
+  - `qmu_grad` is the autodiff of Σ μ·E through the same discrete pipeline,
+    so it is exactly consistent with the field the SCF uses. There is no
+    hand-written dipole spreading.
+  - The slab planar term is as in `recip_shared`.
+- **Driver:**
+  - `main_scan --kspace auto|explicit|pme` (`--pme-spacing`, default 1.0 Å;
+    `--pme-order`, default 6).
+  - `auto` picks PME when electrodes are set and the explicit-k sum
+    otherwise, so bulk runs keep the reference code's k-space.
+  - `--reference-parity` forces explicit.
+- **Gaussian electrode charges enter k-space as points.** Their width is an
+  exact short-ranged real-space correction, −erfc(ηr)/r: energy and forces
+  agree to 4e-15 with the Gaussian-factor form; site potentials agree up to
+  a uniform constant.
+- **Validation:**
+  - `gomd/tests/check_pme.py`, 300 random charges, slab and bulk:
+    - at 0.5 Å / order 8, PME = converged explicit-k to 4e-9 (energy) and
+      5e-10 (field), with errors falling steadily with spacing and order;
+    - force = −∇E to 8e-14;
+    - `qmu_grad` = analytic explicit-k to 3e-9.
+  - Self-test check 8b (`md-input`): PME 1.0 Å / order 8 = explicit-k
+    14/14/14 to 3e-7. The self-test is now 15/15.
+- **Accuracy and cost on the `md-input3` slab** (α 0.23, vs explicit
+  11/11/66; table in `md-output/kspace_convergence_pme_md-input3.txt`).
+  The GPU time is one pass with energy, force and the Q–μ gradient on the
+  RTX 5070.
+
+  | k-space | F rms / max (kcal/mol/Å) | electrode φ rms / max | GPU |
+  |---|---|---|---|
+  | explicit 7/7/25 | 0.035 / 0.40 | 3.4 / 10.6 mV | 20–40 ms |
+  | explicit 8/8/35 | 0.0022 / 0.036 | 0.18 / 0.60 mV | 70–84 ms |
+  | PME 2.0 Å p6 (18×18×108) | 0.0009 / 0.021 | 0.014 / 0.077 mV | 2.7 ms |
+  | PME 1.5 Å p6 (24×24×144) | 0.0001 / 0.0026 | 0.002 / 0.016 mV | 2.9 ms |
+  | PME 1.0 Å p6 (36×36×216), default | <1e-4 / 0.0002 | 0.0001 / 0.0008 mV | 3.5 ms |
+  | PME 1.0 Å p8 | <1e-4 / <1e-4 | ~0 | 5.6 ms |
+- **MD:**
+  - `md-input3` slab, polarizable NVE over 200 fs with PME: TE within
+    ±1 kcal/mol; 44 ms/step, vs 57–67 with explicit 7/7/25.
+  - Bulk `md-input`: about even, 22.5–24.4 vs 21.7 ms/step, with a
+    standalone pass of 2.6 vs 3.6 ms.
+  - The laptop GPU switches between two clock states (bulk: ~22 vs
+    ~34 ms/step), so compare timings only within a run, or alternate runs.
+- **Harness note:** the WSL VM has 7 GB of RAM. Scoring several large k-space
+  settings in one process gets the process killed, so
+  `kspace_convergence.py --cache` stores the prepared cell and the reference
+  for one-setting-per-process runs.
+
+### 4.24 Slab electrostatics: 2D Ewald (constant-potential task, P1, 2026-11-18)
+- **`forces/ewald2d_ref.py`**: fp64 numpy references for point and Gaussian
+  charges, for small N. Each returns the energy, the potential at each site
+  (dU/dq, which a constant-potential electrode needs) and the forces.
+  - **`ewald2d_exact`:** the 2D Ewald sum (Hu, JCTC 2014 eqs 37–39) with
+    Gaussian charges as in Reed et al. 2007 (eq A31).
+    - Pair smearings: 1/σ² = 1/α² + 1/η_i² + 1/η_j².
+    - Unlike Reed's A31, the real-space kernel keeps the full
+      erf(s r)/r − erf(σ r)/r. For graphite (C–C 1.41 Å, η 1.979 Å⁻¹) the
+      term Reed drops is 0.6 % at nearest neighbours.
+  - **`ewald3dc` / `recip3d`:** the 3D sum in a box taller than the slab plus
+    the planar dipole term 2π M_z²/V. This is the trapezoid rule for the
+    2D sum's k_z integral.
+- **GPU path:** `recip_shared.make_recip(..., slab=True)` adds the planar term.
+  - Energy: + 2π M_z²/V, with M_z = Σ q z.
+  - The field gets a uniform −4π M_z/V in z, so the classical force, the
+    SCF field and the charge–dipole energy all carry it.
+  - `qmu_grad` gets −4π q_l Σ μ_z / V.
+  - Induced dipoles do not enter M_z: APPLE&P's μ–μ interaction is real-space
+    only (RF/taper), so it has no k = 0 term. (This holds with
+    `--dipole-lr off`. With the long-range dipole term on, the default for
+    slab runs since P7, the planar term includes the dipoles' Σμ_z; §4.34.)
+- **Driver:**
+  - `main_scan --slab-height` turns the planar term on; `--no-planar-term`
+    turns it off, for comparisons.
+  - `--kmax kx,ky,kz` overrides the k-limits; restarts keep them.
+  - The log names the k-space mode.
+- **Validation** (`gomd/tests/check_ewald2d.py`; 184 sites: 4 Gaussian layers
+  plus 40 points, in a 12 × 13 Å cell):
+  - exact 2D sum independent of α (0.3 / 0.4 / 0.5): energy, site potentials
+    and forces to 2e-15;
+  - isolated Gaussian–Gaussian and point–Gaussian pairs in a 300 Å cell:
+    analytic energy to the predicted lateral-image term (1.5e-6);
+  - 3D sum + planar term vs exact, as the vacuum gap grows (Lₓ 12 Å):
+
+    | gap | 18 Å | 24 Å | 36 Å | 48 Å |
+    |---|---|---|---|---|
+    | max dF | 5e-7 | 3e-8 | 7e-11 | 2e-13 |
+
+    This tracks exp(−2π·gap/Lₓ). Without the planar term the error stays at
+    6e-2.
+  - GPU pass = numpy reference to 2e-13 kcal/mol/Å; force = −∇E; `qmu_grad`
+    = autodiff.
+  - For `md-input3` (Lₓ 33.8 Å) the 76.8 Å gap of the 205 Å slab puts the
+    image error near exp(−14).
+- **k-space convergence on the `md-input3` slab** (α 0.23, reference
+  11/11/66; `gomd/tests/kspace_convergence.py`, table in
+  `md-output/kspace_convergence_md-input3.txt`):
+
+  | kmax | k-vectors | dE (kcal/mol) | F rms / max (kcal/mol/Å) | field rms (V/Å) | electrode φ rms / max | GPU pass |
+  |---|---|---|---|---|---|---|
+  | 7/7/25 (input, scaled) | 2,535 | −14.0 | 0.035 / 0.40 | 5e-3 | 3.4 / 10.6 mV | 36 ms |
+  | 8/8/35 | 4,645 | −0.80 | 0.0022 / 0.036 | 3e-4 | 0.18 / 0.60 mV | 70 ms |
+  | 9/9/45 | 7,639 | −0.028 | 0.0001 / 0.0015 | 9e-6 | 0.004 / 0.015 mV | does not fit 8 GB |
+
+  - The real-space cutoff error at α 0.23 and 12 Å is roughly 0.005
+    kcal/mol/Å (Kolafa–Perram estimate; erfc(α r_c) = 9.5e-5). That makes
+    8/8/35 the balanced choice.
+  - In a full polarizable step on the 8 GB RTX 5070, 8/8/35 does not fit:
+    each (sites × k) fp64 table is 652 MB and the pass keeps several. It
+    needs Colab (L4 / A100) until the pass is made memory-lean (k-chunked or
+    PME).
+- **NVE in the slab with the planar term** (7/7/25, 200 fs): TE within
+  3640.3–3642.2 kcal/mol, the same band as without it.
+  - With neutral electrodes the term is small (0.02 kcal/mol at step 0).
+  - It will dominate once the electrodes carry charge: ±5 e, 108 Å apart,
+    gives about 2,500 kcal/mol.
 
 ### 4.23 `electrodes.py` — fixed electrodes (constant-potential task, P0, 2026-11-18)
 Sets up an electrode | electrolyte | electrode cell with both electrodes held
@@ -627,7 +1774,8 @@ them variable (design in `PROJECT_STATUS.md`, task 3).
   - kmax_z scales with the height (16 → 25 for 131.6 → 205 Å), which keeps
     the z k-space cutoff.
   - The k-space sum is still 3D Ewald with tinfoil boundaries until P1 adds
-    the planar dipole term.
+    the planar dipole term. (Done in P1, §4.24; `--no-planar-term` keeps the
+    3D sum for comparisons.)
 - **Freezing.**
   - Electrode velocities are zeroed and `D['frozen']` is set.
     `make_md_step(frozen=...)` removes frozen atoms from the moved, kicked
@@ -801,7 +1949,9 @@ They are validated separately from the PFF.
 - All sites, lone pairs included, are wrapped into [0, L). The parser shifts
   every atom when it meets a negative coordinate.
 - **`main_scan`** writes it at the end of a valid run (default
-  `<out>_restart`) and every `--restart-every` steps. Writes are atomic.
+  `<out>_restart`, the extension stripped) and every `--restart-every` steps.
+  `coords.inp` is written to a temporary file and renamed, so it is never
+  half-written; the copied inputs and `_profiles.npz` are plain writes.
   After an overflow it is not written.
 - **Round trip** (`gomd/tests/check_restart.py`):
   - read back: positions 1.4e-12 Å, velocities 5e-10 m/s, chain state exact;
@@ -813,7 +1963,7 @@ They are validated separately from the PFF.
   force, as any run from `coords.inp` does: ΔKE 0.05 kcal/mol at step 1. The
   neighbor list and the SCF predictor history also start fresh.
 
-### 4.20 `profile_step.py` — per-phase profiler (2026-11-17, not yet run)
+### 4.20 `profile_step.py` — per-phase profiler (2026-11-17; run on the RTX 5070 the same day, `md-output/profile_polarizable_RTX5070_20261117*.txt`, §7)
 `python -m gomd.profile_step --input-dir ./md-input --ref-dir ./pkg
 --polarizable --tolpol 1e-8 --out md-output/profile.txt`, or Colab cell 10.
 Each phase is jit'd and timed on its own: the median of `--reps` calls, with
@@ -937,39 +2087,49 @@ lone-pair redistribution vs the chain rule 2e-16.
 
 ## 6. Known gaps / caveats (honest status)
 
-- **UMA is untested on a GPU.** Everything around fairchem is tested: the
-  protocol, units, elements, lone-pair handling, error reporting, and the
-  calls against a stand-in with fairchem 2.25's signatures. Unknown:
-  - memory and speed for 7,400 atoms (a T4's 15 GB may not be enough);
-  - whether fairchem's torch 2.13 (CUDA 13 wheels) runs on the Colab driver
-    (the notebook tries CUDA 12 builds first when the driver is older);
-  - the science: UMA's `omol` head was trained on non-periodic molecules and
-    is used here with periodic boundaries on a condensed-phase electrolyte.
-    Compare with `omc`, and treat UMA-vs-PFF differences as model
-    differences, not errors.
+- **UMA is validated on a Colab L4 on the 2,002-atom vacuum cluster**
+  `md-input2/sphere_2000.xyz` (§4.22), not on the full systems.
+  - UMA on the 7,400-atom `md-input2/system.xyz` ran out of memory on a
+    40 GB A100.
+  - The science: UMA's `omol` head was trained on non-periodic molecules.
+    Compare with `omc` before using it on a periodic condensed phase, and
+    treat UMA-vs-PFF differences as model differences, not errors.
 - **NPT is refused.** The reference NPT is driven by a wrong pressure (pair
   virial set equal to the pair energy; no bonded, SHAKE or lone-pair virial;
   the Ewald virial tensor is never reset), so there is no valid NPT to port.
   GOMD needs its own virial first.
 - **Deliberate departures from the reference** (restore with
-  `--reference-parity`):
+  `--reference-parity`, which also switches to the Jacobi SCF with a cold
+  start and the explicit-k sum):
   - SHAKE tolerance 1e-12 instead of 1e-6 (§4.8);
-  - the k-space charge–dipole polarization force (§4.14).
-- **SCF tolerance is an input.** `mdrun.params` sets 1e-4, which leaves E_pol
-  19 kcal/mol unconverged; the driver warns. 1e-8 converges in about 12
-  iterations instead of 4.
+  - the k-space charge–dipole polarization force (§4.14);
+  - Thole damping of the lone-pair fields, a = 2.5 (§4.31);
+  - in slab runs, the long-range dipole–dipole term (§4.34).
+- **APPLE&P in a slab misses the depolarization field.** With
+  `--dipole-lr off`, the real-space-only μ–μ interaction lets the
+  electrolyte over-polarize (P/ε₀ ≈ 1.03 E_free instead of about 0.5), which
+  produced the ±3 e electrode charge at 0 V in P6 (§4.32). The long-range
+  term, on by default for polarizable electrode runs, removes it (§4.36–4.37).
+- **SCF tolerance is an input.** `mdrun.params` sets 1e-4 for `md-input`,
+  which leaves E_pol 19 kcal/mol unconverged; the driver warns. 1e-8
+  converges in about 12 iterations instead of 4. `md-input3` sets 1e-9.
+  Without `--tolpol`, the driver tightens it to 1e-12 with damped electrode
+  charges, or to 1e-10 with the long-range dipole term (§4.19).
 - **ASPC warm start is unsafe with the Jacobi SCF.** From a biased start the
   step-change test `max|Δμ|² ≤ tolpol` stops at the wrong fixed point (a 1%
   dipole error → E_pol ~24 kcal/mol off; a `min_iter` floor did not fix it).
-  Cold start is the default. The reference warm-starts, and its logged PE
-  drifts away from a fresh evaluation at its own positions by
+  So Jacobi always starts cold. The default is PCG with a predicted start,
+  whose residual test is safe (§4.11). The reference warm-starts, and its
+  logged PE drifts away from a fresh evaluation at its own positions by
   ~0.04 kcal/mol per step even at tolpol 1e-10.
 - **SHAKE Jacobi vs reference Gauss-Seidel** — same constraint surface,
   trajectories not bit-identical step to step (2e-3 kcal/mol in KE after 10
   steps at tight tolerances).
 - **RESPA** (Large Steps > 1) is not ported; the driver warns and uses dt.
-- **Explicit-k Ewald, not FFT-PME** — bit-matches the reference; FFT-PME would
-  need full re-validation.
+- **Explicit-k Ewald is the bulk default** because it bit-matches the
+  reference. Smooth PME exists since 2026-11-18 (§4.25), is validated against
+  a converged explicit-k sum (self-test 8b), and is the default with
+  electrodes.
 - **Hard μ-μ cutoff in this input.** rtaper 14.5 > rcut 12, so the
   dipole–dipole terms stop abruptly at 12 Å, in the reference too.
   - Each pair crossing the cutoff makes E_pol jump by ~1e-4 kcal/mol.
@@ -980,9 +2140,22 @@ lone-pair redistribution vs the chain rule 2e-16.
     dt-dependent drift. GOMD implements the taper with the true derivative.
     The reference `dtau_func`, (r − ro)(r − rtaper)²/tauden, is not the
     derivative of its `tau_func`.
-- **Restart output exists since 2026-11-17** (§4.21), but there is no
-  trajectory output yet. The equipartition test is waiting on an
-  equilibrated configuration, which can now be built in chained runs.
+- **Restart output exists since 2026-11-17** (§4.21), and DCD + PDB
+  trajectory output (`--traj-every`) since 2026-11-19 (§4.30). The
+  equipartition test is still waiting on an equilibrated configuration.
+- **Stopping and failed runs.**
+  - A SIGINT has no handler. It takes effect when the running chunk returns,
+    and then no final restart or profiles are written.
+  - A run that stops with exit code 2 (SCF cap, blow-up guard, list
+    overflow) writes no restart, but its profile files include the failed
+    chunk. Their `t_last` then lies past the last good restart, so leave
+    them out of a `merge_segments` join.
+- **Small behaviours worth knowing.**
+  - The SHAKE tolerance in `mdrun.params` is parsed but not used; see
+    `--shake-tol` in §4.19.
+  - Reaching `--shake-max-iter` is silent.
+  - The SCF-cap test uses `>=`, so a solve that converges on exactly its
+    `--scf-max-iter`-th product also stops the run.
 - **Neighbor capacity.** The on-device list holds 1.25× the first build's
   pairs (`--nb-capacity`). Since 2026-11-17 an overflow stops the run instead
   of dropping pairs silently.
@@ -1015,16 +2188,13 @@ lone-pair redistribution vs the chain rule 2e-16.
 
 ## 7. Performance — measurements and findings
 
-| Stage | V100 ms/step |
-|-------|--------------|
-| Host-loop driver, recompile every neighbor rebuild | 2253 |
-| Fixed-capacity padded pairs (no recompile) | 843 → ~810 |
-| On-device neighbor build + `lax.scan` + segsum, classical | **9.2** |
-| Same, full polarizable | **53–58** (56 avg) |
+All current numbers are from the RTX 5070 Laptop GPU (8 GB, local WSL). Its
+clocks switch between two states (bulk polarizable: ~22 vs ~34 ms/step), so
+compare only runs made back to back, or alternate them.
 
-RTX 5070 Laptop (8 GB, local WSL), polarizable NVE, 2,000 steps, tolpol 1e-8,
-with neighbor rebuilds on drift (159 in 2,000 steps). Energy conservation is
-the same in every row (2026-11-17):
+**Bulk `md-input`** (8,716 sites), polarizable NVE, 2,000 steps, tolpol 1e-8,
+neighbor rebuilds on drift (159 in 2,000 steps). Energy conservation is the
+same in every row (2026-11-17):
 
 | Stage | ms/step |
 |-------|---------|
@@ -1035,10 +2205,37 @@ the same in every row (2026-11-17):
 | + per-step compaction to pairs inside rcut + 0.05 Å | 27.8 |
 | + one shared k-space pass | 27.6 |
 | + induced-force erfc/exp from the reference tables | **21.6** |
-| classical force field, same run settings | 6.6 |
+| classical force field, same run settings | **6.6** |
 
-Laptop GPU clocks vary by up to ±50% between runs; compare runs made back to
-back.
+With PME instead of explicit k-space the bulk step is about even (22.5–24.4
+vs 21.7 ms/step); explicit k stays the bulk default.
+
+**Electrode slab `md-input3`** (17,544 sites, 205 Å slab, PME 1 Å / order 6,
+NVE, 200 fs, 2026-11-18/19):
+
+| Run | ms/step |
+|-----|---------|
+| classical, fixed electrode charges | 16.4 |
+| classical, constant potential at 2 V | **15.7** |
+| polarizable, fixed electrode charges | **44** (57–67 with explicit k 7/7/25) |
+| polarizable, constant potential at 2 V, tolpol 1e-9 | **64** (69 before P4) |
+| old Fortran code, 40 MPI ranks | ≈225 |
+
+The constant-potential solve itself is free in the classical run (one extra
+PME pass, a 3,584² matvec). Coupled to the dipoles it costs about 20 ms/step
+(25 before P4 dropped the padded slots of the electrode–electrolyte pair
+list): two PME-sized operations per Schur application, about 3.6
+applications per step (§4.28).
+
+**History: the earlier engine on the OSC Pitzer V100** (200-step runs, before
+the 2026-11-16 defaults; not re-measured since):
+
+| Stage | V100 ms/step |
+|-------|--------------|
+| Host-loop driver, recompile every neighbor rebuild | 2253 |
+| Fixed-capacity padded pairs (no recompile) | 843 → ~810 |
+| On-device neighbor build + `lax.scan` + segsum, classical | 9.2 |
+| Same, full polarizable (Jacobi SCF) | 53–58 (56 avg) |
 
 Findings:
 1. **The 800 ms/step was the host neighbor build**, not the force kernels:
@@ -1047,14 +2244,19 @@ Findings:
 2. **fp32 alone did nothing** (810 → 807) while the scatter was atomic and
    fp64: the pair kernel is gather/scatter-bound. fp32 pays off together with
    the `segment_sum` scatter.
-3. The old CPU-sandbox breakdown (pair 67%, reciprocal 32%) does not carry to
-   the GPU. **Profile the polarizable step per phase on the V100** before any
-   further work; FFT-PME waits for that profile.
+3. **Padding and scatters dominated the GPU step**, not arithmetic. The
+   per-phase profile on the RTX 5070
+   (`md-output/profile_polarizable_RTX5070_20261117b.txt`) showed the padded
+   `(0,0)` slots and the serialized neighbor-build scatter as the largest
+   costs; dropping them gave 46.2 → 27.8 ms/step.
+4. After those fixes the reciprocal-space passes were the largest group
+   (~15 ms per evaluation); XLA already shared most of their work, so one
+   shared pass saved only 0.2 ms.
 
-Likely next levers (to confirm by profile): a contracting SCF solver (fewer
-iterations, and makes ASPC safe), sharing pair geometry between the field,
-SCF and force passes, and the k-space cos/sin used by both the reciprocal force
-and the reciprocal field.
+Next levers: nothing large is left without a change of method: fewer SCF
+products per step, or a learned SCF (roadmap step 3). For the coupled
+constant-potential step the Schur applications are the floor of an exact
+solve (§4.28).
 
 ---
 
@@ -1080,12 +2282,31 @@ GOMD/
 6. run;
 7. summary and run history (`md-output/colab_runs.csv`);
 8. plots;
-9. self-test.
+9. self-test;
+10. per-phase profile;
+11. MLIP-only MD (md-input2);
+12. electrode runs on md-input3 (constant potential; run cells 1–3 first).
+    Cell 12 is self-contained: it copies `gomd/`, `pkg/` and `md-input3/` to
+    the VM and writes to `md-output/` on Drive.
+    - `EDL_MODE = 'benchmark'`: 1,000 steps at the production settings
+      (polarizable, constant potential, dispersion, lone-pair damping).
+      Prints ms/step and hours per ns for this GPU.
+    - `EDL_MODE = 'segment'`: one production segment of `EDL_SEGMENT_PS` of
+      run `EDL_RUN`, as `md-output/edl_<run>_segNNN`. It continues from the
+      newest `edl_<run>_seg*_restart`, or starts from `EDL_START` for the
+      first segment.
+      - Re-run the cell once per session. A restart is written every
+        `EDL_RESTART_PS`, so a session that dies loses at most that much.
+      - `EDL_RAMP_PS` applies to the first segment only. Branch the 1 V and
+        2 V runs from the 0 V restart at 1 ns with `EDL_START`.
+      - Join the segments with `python -m gomd.tools.merge_segments`
+        (§4.30).
 
 Logs go straight to `md-output/` on Drive. For UMA, add the Colab secret
-`HF_TOKEN` with access to `facebook/UMA`; the model is cached in
-`My Drive/GOMD/fairchem_cache`. GPU choice: A100/H100 have fast fp64; T4/L4
-do not, and the SCF, Ewald and bonded terms run in fp64.
+`HF_TOKEN` with access to `facebook/UMA`. The model is cached on the VM's
+local disk by default; with `UMA_CACHE_ON_DRIVE = True` in cell 5 it is
+cached in `My Drive/GOMD/fairchem_cache` instead. GPU choice: A100/H100 have
+fast fp64; T4/L4 do not, and the SCF, Ewald and bonded terms run in fp64.
 
 **Command line:**
 ```bash
@@ -1119,10 +2340,16 @@ ls md-input/ff.dat pkg/input_parser.py
 ls pkg/*.py | wc -l                             # 20
 ```
 
-Expected: ~30–110 s setup, then `Initial classical PE: 3414.451` or
-`Initial polarizable PE: -3611.536` (tolpol 1e-4; −3630.603 at 1e-8 or
-tighter). The last digit varies by ~5e-4 with the fp32 summation order. Then
-one log line per `--print-every` steps.
+Expected setup time, from the recorded `.console` files: `md-input` about
+25 s on the laptop and about 100 s on Colab; `md-input3` 100–120 s on the
+laptop and 400–450 s on an L4. Then `Initial classical PE: 3414.451`, or for
+`--polarizable --tolpol 1e-8` with the current defaults (PCG, predicted
+start, lone-pair damping on) `Initial polarizable PE: -3630.531`
+(`md-output/p6_lpdamp_bulk_nve.out`). Without lone-pair damping it is
+−3630.610 (`bulk_nve_kspace_explicit.out`); the fully converged value at
+tolpol 1e-10 is −3630.603 (§5). The older −3611.536 at tolpol 1e-4 predates
+lone-pair damping and has not been rerun. The last digit varies by ~5e-4 with the fp32
+summation order. Then one log line per `--print-every` steps.
 
 Environment variable for the reference setup: `GOMD_GPU_PAIR=0` disables the
 GPU pair builder used during setup (default on); `GOMD_GPU_PAIR_VERIFY=1`
@@ -1134,18 +2361,29 @@ cross-checks it against the CPU path.
 
 - Done:
   - classical and fully polarizable APPLE&P MD on the GPU, validated against
-    the reference (9.2 / ~56 ms/step on the V100 before the 2026-11-16
-    defaults);
+    the reference (6.6 / 21.6 ms/step on the RTX 5070 laptop for
+    `md-input`);
+  - PCG SCF with a predicted start, per-phase GPU profile, PME;
   - NVT;
-  - MLIP provider with PFF/MLIP comparison and MLIP-driven dynamics.
+  - MLIP provider with PFF/MLIP comparison and MLIP-driven dynamics, UMA
+    validated on a Colab L4;
+  - constant-potential electrodes P0–P5 (fixed electrodes, slab Ewald, PME,
+    constant potential coupled to the induced dipoles, voltage ramp, charge
+    and Poisson output, damped charges, slab dispersion; §4.23–4.29);
+  - production outputs, lone-pair Thole damping, and the long-range
+    dipole–dipole term that slab runs need (P6–P7; §4.30–4.36);
+  - EDL runs with the term on: 0 V to 263 ps and a 2 V branch to 493 ps
+    (§4.37–4.38).
 - Next engine work:
-  - UMA on a Colab GPU (memory, speed, `omol` vs `omc`);
-  - per-phase GPU profile with the new defaults;
-  - a contracting SCF solver;
+  - constant potential: decide the remaining production runs (0 V
+    production, 1 V, more 2 V) and where they run. The 2 V branch had not
+    levelled off at 493 ps, and the 1.2 V drop across its bulk is
+    unexplained (§4.38);
   - a virial, then NPT;
-  - an induced-force check against the polarization functional.
+  - UMA `omol` vs `omc`.
 - Roadmap:
-  - step 2: constant-potential EDL;
+  - step 2: constant-potential EDL (engine side done, above; production
+    runs under way);
   - step 3: ML replaces `solve_scf`;
   - step 4: ML/MM — the hybrid PFF/MLIP region (subtractive ONIOM first) on
     top of the provider interface.

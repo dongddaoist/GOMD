@@ -37,6 +37,23 @@ Energy terms (sums over ordered pairs i, j including i = j where stated):
   k = 0     -pi/A sum_{i,j} q_i q_j [z_ij erf(sig z_ij) + exp(-sig^2 z_ij^2)/(sig sqrt pi)]
   self      -sum_i q_i^2 sig_ii / sqrt(pi)  +  sum_{Gaussian i} q_i^2 eta_i / sqrt(2 pi)
 The system must be neutral.
+
+Point dipoles (P7-0, 2026-11-24): the reference for the long-range induced
+dipole-dipole term of the full-Ewald polarizable model (doc 4.32, 4.33).
+  dipole_ewald    Ewald sum of point dipoles, U = -1/2 sum' mu_i . T_ij mu_j:
+                  real-space erfc part + k-space + self (+ planar for a slab:
+                  the EW3DC form, as for the charges). The field is
+                  E_i = -dU/dmu_i, so E_i = sum_j T_ij mu_j.
+  dipole_lr       the long-range term T_LR added to the APPLE&P short range:
+                  k-space + self (+ planar) minus the erf part of every pair
+                  within rc (listed or excluded). Inside rc the APPLE&P T is
+                  then unchanged; beyond rc the total is the bare tensor up to
+                  T_erfc(r >= rc).
+  dipole_direct_lateral   the 2D-periodic dipole sum done directly over the
+                  lateral images with a continuum tail: an independent route
+                  for the slab, sharing no Ewald code. (A +-q pair route through
+                  ewald2d_exact was tried and dropped: its cancellation, ~q^2/d,
+                  limits it to ~1e-5.)
 """
 from __future__ import annotations
 import numpy as np
@@ -209,3 +226,212 @@ def ewald3dc(x, q, eta, box, alpha, rcut, kmax, planar=True, chunk=256):
     Us, ps = _self(q, eta, alpha)
     Ur, pr, Fr, _ = recip3d(x, q, eta, box, alpha, kgrid(kmax), 1.0, planar, chunk)
     return U + Us + Ur, phi + ps + pr, F + Fr
+
+
+# ---------------------------------------------------------------------------
+# Point dipoles (P7-0). Gaussian units: mu in e*A, field in e/A^2, energy e^2/A.
+# ---------------------------------------------------------------------------
+
+def dipole_B(r, beta, lmax=3):
+    """[B_0, ..., B_lmax](r), the Ewald-screened dipole kernels:
+    B_0 = erfc(beta r)/r,
+    B_l = [(2l - 1) B_{l-1} + (2 beta^2)^l exp(-beta^2 r^2) / (beta sqrt pi)] / r^2.
+    beta = 0 gives the bare kernels 1/r, 1/r^3, 3/r^5, 15/r^7. They satisfy
+    dB_l/dr = -r B_{l+1}; the field of mu_j at i is B_2 (mu_j.d) d - B_1 mu_j."""
+    r = np.asarray(r, float)
+    out = [erfc(beta * r) / r if beta > 0 else 1.0 / r]
+    ex = np.exp(-(beta * r) ** 2) if beta > 0 else None
+    for l in range(1, lmax + 1):
+        t = (2 * l - 1) * out[-1]
+        if beta > 0:
+            t = t + (2.0 * beta * beta) ** l * ex / (beta * SQPI)
+        out.append(t / (r * r))
+    return out
+
+
+def _shifts(box, rcut, periodic_z):
+    L = np.asarray(box, float)
+    nx, ny = (int(np.ceil((rcut + L[a]) / L[a])) for a in (0, 1))
+    nz = int(np.ceil((rcut + L[2]) / L[2])) if periodic_z else 0
+    return [np.array([ix * L[0], iy * L[1], iz * L[2]])
+            for ix in range(-nx, nx + 1) for iy in range(-ny, ny + 1) for iz in range(-nz, nz + 1)]
+
+
+def taper_fn(r, rtaper, ro):
+    """APPLE&P's dipole-dipole switch tau(r) and dtau/dr: 1 below rtaper, a cubic
+    to 0 at ro, tau = 1 + w^2 (w/3 + (rtaper - ro)/2) / tauden, w = r - rtaper,
+    tauden = (ro - rtaper)^3 / 6 (polarization_full.geometry)."""
+    r = np.asarray(r, float)
+    tauden = (ro - rtaper) ** 3 / 6.0
+    w = r - rtaper
+    mid = (r > rtaper) & (r < ro)
+    tau = np.where(r <= rtaper, 1.0, np.where(r >= ro, 0.0, 1.0 + w * w * (w / 3.0 + 0.5 * (rtaper - ro)) / tauden))
+    dtau = np.where(mid, w * (r - ro) / tauden, 0.0)
+    return tau, dtau
+
+
+def dipole_real(x, mu, box, beta, rcut, periodic_z=False, pair_mask=None, rmin=0.0, taper=None):
+    """Pair sum over images with rmin <= r < rcut of the erfc-screened (beta > 0)
+    or bare (beta = 0) dipole tensor: U, E (field at every site), F (forces).
+    Lateral images always, z images with periodic_z. pair_mask (n,n) bool,
+    symmetric: the pairs to include (default all; the diagonal selects the
+    self-image terms i = j, n != 0, which carry no force). i = j at n = 0 is
+    always left out. taper = (rtaper, ro): weight every pair by tau(r)
+    (taper_fn); the forces then carry the -u tau' d/r term."""
+    x = np.asarray(x, float); mu = np.asarray(mu, float)
+    n = len(x)
+    pm = np.ones((n, n), bool) if pair_mask is None else np.asarray(pair_mask, bool)
+    U = 0.0; E = np.zeros((n, 3)); F = np.zeros((n, 3))
+    d0 = x[:, None, :] - x[None, :, :]                       # r_i - r_j
+    mm = mu @ mu.T                                           # mu_i . mu_j
+    eye = np.eye(n, dtype=bool)
+    for sh in _shifts(box, rcut, periodic_z):
+        d = d0 + sh
+        r = np.sqrt((d * d).sum(-1))
+        m = pm & (r < rcut) & (r >= rmin)
+        if not np.any(sh):
+            m &= ~eye
+        if not m.any():
+            continue
+        rr = np.where(m, r, 1.0)
+        _, B1, B2, B3 = dipole_B(rr, beta, 3)
+        B1 = np.where(m, B1, 0.0); B2 = np.where(m, B2, 0.0); B3 = np.where(m, B3, 0.0)
+        mid = np.einsum('ijk,ik->ij', d, mu)                 # mu_i . d
+        mjd = np.einsum('ijk,jk->ij', d, mu)                 # mu_j . d
+        u = B1 * mm - B2 * mid * mjd                         # pair energy (unweighted)
+        if taper is not None:
+            tau, dtau = taper_fn(rr, *taper)
+            tau = np.where(m, tau, 0.0); dtau = np.where(m, dtau, 0.0)
+        else:
+            tau = np.where(m, 1.0, 0.0); dtau = np.zeros_like(rr)
+        E += np.einsum('ij,ijk->ik', tau * B2 * mjd, d) - (tau * B1) @ mu
+        U += 0.5 * np.sum(tau * u)
+        mf = m & ~eye                                        # self images: no force
+        B2f = np.where(mf, tau * B2, 0.0); B3f = np.where(mf, tau * B3, 0.0)
+        F += (np.einsum('ij,ijk->ik', B2f * mm - B3f * mid * mjd - np.where(mf, u * dtau / rr, 0.0), d)
+              + (B2f * mjd).sum(1)[:, None] * mu + (B2f * mid) @ mu)
+    return U, E, F
+
+
+def dipole_recip(x, mu, box, beta, kint, chunk=256):
+    """k-space part of the dipolar Ewald sum over the full integer set kint
+    (k != 0, both signs): U, E, F. A_k = sum_j (k.mu_j) cos(k.r_j),
+    B_k = sum_j (k.mu_j) sin(k.r_j), U = 2 pi/V sum_k w_k (A_k^2 + B_k^2),
+    w_k = exp(-k^2/4 beta^2)/k^2."""
+    x = np.asarray(x, float); mu = np.asarray(mu, float)
+    n = len(x)
+    box = np.asarray(box, float); V = float(np.prod(box))
+    U = 0.0; E = np.zeros((n, 3)); F = np.zeros((n, 3))
+    Hall = np.asarray(kint, float) * (2 * np.pi / box)
+    for c0 in range(0, len(Hall), chunk):
+        H = Hall[c0:c0 + chunk]
+        k2 = (H * H).sum(1)
+        w = np.exp(-k2 / (4 * beta * beta)) / k2
+        ph = x @ H.T
+        c, s = np.cos(ph), np.sin(ph)
+        mk = mu @ H.T                                        # (n, m): k . mu_i
+        A = (mk * c).sum(0); B = (mk * s).sum(0)
+        U += (2 * np.pi / V) * np.sum(w * (A * A + B * B))
+        E += -(4 * np.pi / V) * ((c * A + s * B) * w) @ H
+        F += -(4 * np.pi / V) * ((mk * (c * B - s * A)) * w) @ H
+    return U, E, F
+
+
+def dipole_self(mu, beta):
+    """Removes each dipole's interaction with its own Gaussian in the k-space
+    sum: U = -(2 beta^3 / 3 sqrt pi) sum |mu|^2, E = +(4 beta^3 / 3 sqrt pi) mu."""
+    mu = np.asarray(mu, float)
+    c = 2.0 * beta ** 3 / (3.0 * SQPI)
+    return -c * float(np.sum(mu * mu)), 2.0 * c * mu
+
+
+def dipole_planar(mu, box):
+    """EW3DC planar term of the dipoles alone: U = 2 pi M_z^2 / V, M_z = sum mu_z;
+    the field -4 pi M_z / V along z at every site; no force."""
+    mu = np.asarray(mu, float)
+    V = float(np.prod(np.asarray(box, float)))
+    Mz = float(mu[:, 2].sum())
+    E = np.zeros_like(mu); E[:, 2] = -(4 * np.pi / V) * Mz
+    return (2 * np.pi / V) * Mz * Mz, E
+
+
+def dipole_kmax(box, beta, tol=6.5):
+    """Integer k limits with exp(-k^2 / 4 beta^2) <= exp(-tol^2) at the edge."""
+    return tuple(int(np.ceil(2 * beta * tol * L / (2 * np.pi))) for L in np.asarray(box, float))
+
+
+def dipole_ewald(x, mu, box, beta, rcut=None, kmax=None, slab=True):
+    """Ewald sum of point dipoles: U, E, F. slab=True: lateral images in real
+    space and the planar term (the box must be taller than the slab, vacuum
+    >= rcut); slab=False: 3D periodic, tinfoil (no planar term). rcut default
+    6.5/beta, kmax default dipole_kmax."""
+    rcut = 6.5 / beta if rcut is None else rcut
+    kmax = dipole_kmax(box, beta) if kmax is None else kmax
+    U, E, F = dipole_real(x, mu, box, beta, rcut, periodic_z=not slab)
+    Uk, Ek, Fk = dipole_recip(x, mu, box, beta, kgrid(kmax))
+    Us, Es = dipole_self(mu, beta)
+    U += Uk + Us; E = E + Ek + Es; F = F + Fk
+    if slab:
+        Up, Ep = dipole_planar(mu, box)
+        U += Up; E = E + Ep
+    return U, E, F
+
+
+def dipole_lr(x, mu, box, beta, rc, kmax=None, slab=True, taper=None):
+    """The long-range term of the APPLE&P + full dipole Ewald model:
+        T_LR mu = E_k + E_self (+ E_planar) - sum_{pairs r < rc} tau(r) T_erf mu,
+    T_erf = T_bare - T_erfc(beta), over every pair (and image) within rc,
+    excluded pairs included (APPLE&P leaves those out, so their k-space part
+    must go too). tau is APPLE&P's dipole-dipole taper (taper = (rtaper, ro);
+    1 without one): inside rtaper the total is APPLE&P's T, and across the
+    taper region it goes over smoothly to T_erf, so nothing jumps at rc (with
+    the plain erf subtraction the total would fall to 0 at rc and jump to
+    T_erf beyond). Returns U_LR, E_LR, F_LR. With no taper, the APPLE&P short
+    range plus this is the full sum minus the excluded pairs and minus
+    T_erfc(r >= rc)."""
+    kmax = dipole_kmax(box, beta) if kmax is None else kmax
+    Uk, Ek, Fk = dipole_recip(x, mu, box, beta, kgrid(kmax))
+    Us, Es = dipole_self(mu, beta)
+    Ub, Eb, Fb = dipole_real(x, mu, box, 0.0, rc, periodic_z=not slab, taper=taper)
+    Uc, Ec, Fc = dipole_real(x, mu, box, beta, rc, periodic_z=not slab, taper=taper)
+    U = Uk + Us - (Ub - Uc); E = Ek + Es - (Eb - Ec); F = Fk - (Fb - Fc)
+    if slab:
+        Up, Ep = dipole_planar(mu, box)
+        U += Up; E = E + Ep
+    return U, E, F
+
+
+def dipole_direct_lateral(x, mu, box_xy, rmax):
+    """The 2D-periodic dipole sum done directly, with no Ewald split: bare
+    tensor over every lateral image with |rho_n| < rmax, plus the continuum
+    tail beyond rmax, (2 pi / A rmax) (mu_i.mu_j - 3/2 mu_i,par . mu_j,par) per
+    ordered pair and its field. It converges as 1/rmax^2 (rmax ~ 6000 A gives
+    ~1e-9 relative here). An independent route for the slab sum; small n
+    only. Returns U, E, F."""
+    x = np.asarray(x, float); mu = np.asarray(mu, float)
+    Lx, Ly = map(float, box_xy); A = Lx * Ly
+    n = len(x)
+    N = int(rmax / min(Lx, Ly)) + 1
+    ix, iy = np.meshgrid(np.arange(-N, N + 1), np.arange(-N, N + 1), indexing='ij')
+    sh = np.stack([ix.ravel() * Lx, iy.ravel() * Ly, np.zeros(ix.size)], 1)
+    rho = np.sqrt((sh[:, :2] ** 2).sum(1))
+    sh = sh[rho < rmax + 2 * max(Lx, Ly)]
+    U = 0.0; E = np.zeros((n, 3)); F = np.zeros((n, 3))
+    tail = 2 * np.pi / (A * rmax)
+    par = np.array([1.0, 1.0, 0.0])
+    for i in range(n):
+        for j in range(n):
+            d = x[i] - x[j] + sh
+            r2 = (d * d).sum(1)
+            m = np.sqrt((d[:, :2] ** 2).sum(1)) < rmax
+            if i == j:
+                m &= r2 > 0
+            d = d[m]; r2 = r2[m]
+            r = np.sqrt(r2); B1 = 1 / (r * r2); B2 = 3 * B1 / r2; B3 = 5 * B2 / r2
+            mid = d @ mu[i]; mjd = d @ mu[j]; mm = mu[i] @ mu[j]
+            U += 0.5 * np.sum(B1 * mm - B2 * mid * mjd) + 0.5 * tail * (mm - 1.5 * (mu[i] * par) @ mu[j])
+            E[i] += (B2 * mjd) @ d - B1.sum() * mu[j] - tail * (mu[j] - 1.5 * mu[j] * par)
+            if i != j:
+                F[i] += ((B2 * mm - B3 * mid * mjd) @ d + (B2 * mjd).sum() * mu[i]
+                         + (B2 * mid).sum() * mu[j])
+    return U, E, F

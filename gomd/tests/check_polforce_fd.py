@@ -23,6 +23,9 @@ def main(argv=None):
     ap.add_argument('--natoms', type=int, default=8)
     ap.add_argument('--h', type=float, default=1e-4)
     ap.add_argument('--seed', type=int, default=0)
+    ap.add_argument('--dipole-lr', choices=['on', 'off'], default='off',
+                    help='P7-2: with the long-range dipole-dipole term (PME k-space, 3D tinfoil)')
+    ap.add_argument('--dipole-beta', type=float, default=0.30)
     args = ap.parse_args(argv)
     from jax import config as jc
     jc.update('jax_enable_x64', True)
@@ -44,7 +47,14 @@ def main(argv=None):
     ii, jj = build_neighbor_pairs(np.asarray(x), D['box'], D['rcut'], skin=1.0, exclusions=D['excl_set'])
     ii, jj = jnp.asarray(ii), jnp.asarray(jj)
     kx, ky, kz = [jnp.asarray(a) for a in build_kvectors(D['box'], *D['klimit'])]
-    pp = make_polarization_parts(D, kx, ky, kz, scf_max_iter=400, solver='pcg')
+    recip = None
+    if args.dipole_lr == 'on':
+        from gomd.forces.pme import make_recip_pme
+        recip = make_recip_pme(D['box'], D['q'], D['alpha'], spacing=1.0, order=6, slab=False,
+                               dipole_beta=args.dipole_beta)
+        print(f"long-range dipole-dipole term ON (beta {args.dipole_beta:g}); {recip['desc']}")
+    pp = make_polarization_parts(D, kx, ky, kz, scf_max_iter=400, solver='pcg', recip=recip,
+                                 dipole_lr=args.dipole_lr == 'on')
     comp = jax.jit(pp['compute'])
     e0, f0, mu0, st = comp(x, ii, jj)
     print(f"device {jax.devices()[0]}  rtaper {D['pol_data']['rtaper']} (rcut {D['rcut']}; taper "

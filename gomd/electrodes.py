@@ -204,7 +204,8 @@ def prepare_electrodes(D, lower, upper, geometry='flat', slab_height=None, rlist
                          f"electrode's top layer and the upper electrode's bottom layer "
                          f"(e.g. atoms {list(k)}); are lower and upper swapped?")
     gap_in = s_up_bot - t_lo
-    info.update({'n_lower': int(sel['lower'].size), 'n_upper': int(sel['upper'].size),
+    info.update({'lower_idx': sel['lower'], 'upper_idx': sel['upper'],
+                 'n_lower': int(sel['lower'].size), 'n_upper': int(sel['upper'].size),
                  'inner_gap': float(gap_in), 'stack_height': float(H)})
 
     if slab_height is not None:
