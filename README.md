@@ -120,12 +120,12 @@ The expected setup output and log format are in [Getting started](docs/getting-s
 
 ## Performance
 
-RTX 5070 Laptop GPU under WSL, current defaults, NVT at 0.5 fs, two rounds alternated
+RTX 5070 Laptop GPU under WSL, current defaults, NVT, two rounds alternated
 (2026-11-30), unless a row says otherwise:
 
 | System | Model | ms/step | 
 |---|---|---|
-| `md-input`, 8,716 sites, periodic | classical | **3.7** | 
+| `md-input`, 8,716 sites, periodic | classical | **3.7** (23.35 ns/d at 1.0 fs step) | 
 | `md-input` | polarizable (PCG, tolpol 1e-8) | **13.1** | 
 | `md-input3`, 17,544 sites, slab, PME | classical, constant potential at 2 V | **15** | 
 | `md-input3` | production settings, real-space dipole–dipole only (`--dipole-lr off`) | **55**  | 
