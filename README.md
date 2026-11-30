@@ -139,7 +139,6 @@ RTX 5070 Laptop GPU under WSL, current defaults, NVT, two rounds alternated
   - smooth PME instead of the explicit-k sum in bulk.
 - `md-input` also runs at 1 fs (`--dt 1.0`, every bond rigid), which halves the cost per ns: about
   1.0 h per ns classical and 3.6 h per ns polarizable. `md-input3` stays at 0.5 fs.
-- The old Fortran code ran `md-input3` at about 225 ms/step on 40 MPI ranks.
 - The laptop GPU changes clock states, so compare only runs made back to back.
 
 More, including the comparison with OpenMM, is in
