@@ -126,7 +126,7 @@ RTX 5070 Laptop GPU under WSL, current defaults, NVT, two rounds alternated
 | System | Model | ms/step | 
 |---|---|---|
 | `md-input`, 8,716 sites, periodic | classical | **3.7** (23.35 ns/d at 1.0 fs step) | 
-| `md-input` | polarizable (PCG, tolpol 1e-8) | **13.1** | 
+| `md-input` | polarizable (PCG, tolpol 1e-8) | **13.1** (6.6 ns /d at 1.0 fs step) | 
 | `md-input3`, 17,544 sites, slab, PME | classical, constant potential at 2 V | **15** | 
 | `md-input3` | production settings, real-space dipole–dipole only (`--dipole-lr off`) | **55**  | 
 | `md-input3` | production settings + long-range dipole term (the slab default) | **69** | 
