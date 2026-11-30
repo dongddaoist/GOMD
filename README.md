@@ -120,19 +120,30 @@ The expected setup output and log format are in [Getting started](docs/getting-s
 
 ## Performance
 
-All numbers are from the RTX 5070 Laptop GPU under WSL unless a row says otherwise.
+RTX 5070 Laptop GPU under WSL, current defaults, NVT at 0.5 fs, two rounds alternated
+(2026-11-30), unless a row says otherwise:
 
-| System | Model | ms/step |
-|---|---|---|
-| `md-input`, 8,716 sites, periodic | classical | 6.6 |
-| `md-input` | polarizable (PCG, tolpol 1e-8) | 21.6 |
-| `md-input3`, 17,544 sites, slab, PME | production settings, real-space dipole–dipole only | 69.5 |
-| `md-input3` | production settings + long-range dipole term (the slab default) | 94.8 (52.7 h per ns) |
-| `md-input3` on a Colab L4 | production settings, real-space dipole–dipole only | 81 |
+| System | Model | ms/step | Before 2026-11-29 |
+|---|---|---|---|
+| `md-input`, 8,716 sites, periodic | classical | **3.7** | 6.6 |
+| `md-input` | polarizable (PCG, tolpol 1e-8) | **13.1** | 21.6 |
+| `md-input3`, 17,544 sites, slab, PME | classical, constant potential at 2 V | **15** | 15.7 |
+| `md-input3` | production settings, real-space dipole–dipole only (`--dipole-lr off`) | **55** (30.6 h per ns) | 69.5 |
+| `md-input3` | production settings + long-range dipole term (the slab default) | **69** (38.5 h per ns) | 94.8 (52.7 h per ns) |
+| `md-input3` on a Colab L4 | production settings, real-space dipole–dipole only | 81 (2026-11-20, not re-measured) | |
 
-The production settings are polarizable, constant potential, NVT, slab dispersion and lone-pair
-damping. The old Fortran code ran `md-input3` at about 225 ms/step on 40 MPI ranks. The laptop GPU
-changes clock states, so compare only runs made back to back. More is in
+- The production settings are polarizable, constant potential at 2 V, NVT, slab dispersion and
+  lone-pair damping.
+- The 2026-11-29 speed-ups made the difference:
+  - XLA command buffers;
+  - fp32 polarization pair kernels with fp64 sums, and a strided pair order;
+  - smooth PME instead of the explicit-k sum in bulk.
+- `md-input` also runs at 1 fs (`--dt 1.0`, every bond rigid), which halves the cost per ns: about
+  1.0 h per ns classical and 3.6 h per ns polarizable. `md-input3` stays at 0.5 fs.
+- The old Fortran code ran `md-input3` at about 225 ms/step on 40 MPI ranks.
+- The laptop GPU changes clock states, so compare only runs made back to back.
+
+More, including the comparison with OpenMM, is in
 [Testing and performance](docs/testing-and-performance.md).
 
 ---
