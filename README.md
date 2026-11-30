@@ -124,13 +124,13 @@ RTX 5070 Laptop GPU under WSL, current defaults, NVT at 0.5 fs, two rounds alter
 (2026-11-30), unless a row says otherwise:
 
 | System | Model | ms/step | 
-|---|---|---|---|
+|---|---|---|
 | `md-input`, 8,716 sites, periodic | classical | **3.7** | 
 | `md-input` | polarizable (PCG, tolpol 1e-8) | **13.1** | 
 | `md-input3`, 17,544 sites, slab, PME | classical, constant potential at 2 V | **15** | 
 | `md-input3` | production settings, real-space dipole–dipole only (`--dipole-lr off`) | **55**  | 
 | `md-input3` | production settings + long-range dipole term (the slab default) | **69** | 
-| `md-input3` on a Colab L4 | production settings, real-space dipole–dipole only | 81  ||
+| `md-input3` on a Colab L4 | production settings, real-space dipole–dipole only | 81  |
 
 - The production settings are polarizable, constant potential at 2 V, NVT, slab dispersion and
   lone-pair damping.
