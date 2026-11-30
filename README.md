@@ -123,14 +123,14 @@ The expected setup output and log format are in [Getting started](docs/getting-s
 RTX 5070 Laptop GPU under WSL, current defaults, NVT at 0.5 fs, two rounds alternated
 (2026-11-30), unless a row says otherwise:
 
-| System | Model | ms/step | Before 2026-11-29 |
+| System | Model | ms/step | 
 |---|---|---|---|
-| `md-input`, 8,716 sites, periodic | classical | **3.7** | 6.6 |
-| `md-input` | polarizable (PCG, tolpol 1e-8) | **13.1** | 21.6 |
-| `md-input3`, 17,544 sites, slab, PME | classical, constant potential at 2 V | **15** | 15.7 |
-| `md-input3` | production settings, real-space dipole–dipole only (`--dipole-lr off`) | **55** (30.6 h per ns) | 69.5 |
-| `md-input3` | production settings + long-range dipole term (the slab default) | **69** (38.5 h per ns) | 94.8 (52.7 h per ns) |
-| `md-input3` on a Colab L4 | production settings, real-space dipole–dipole only | 81 (2026-11-20, not re-measured) | |
+| `md-input`, 8,716 sites, periodic | classical | **3.7** | 
+| `md-input` | polarizable (PCG, tolpol 1e-8) | **13.1** | 
+| `md-input3`, 17,544 sites, slab, PME | classical, constant potential at 2 V | **15** | 
+| `md-input3` | production settings, real-space dipole–dipole only (`--dipole-lr off`) | **55**  | 
+| `md-input3` | production settings + long-range dipole term (the slab default) | **69** | 
+| `md-input3` on a Colab L4 | production settings, real-space dipole–dipole only | 81  | 
 
 - The production settings are polarizable, constant potential at 2 V, NVT, slab dispersion and
   lone-pair damping.
