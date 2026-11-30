@@ -19,15 +19,16 @@ It runs electrolytes in two settings:
 | Feature | What it gives you | Docs |
 |---|---|---|
 | Classical MD (APPLE&P-styled force field) | Splined non-bonded terms, bonded terms, lone-pair (dummy) sites, SHAKE, on-device neighbor lists | [MD engine](docs/md-engine.md) |
-| Ensembles | NVE and NVT (Nose–Hoover chain); NPT is refused because there is no virial yet | [MD engine](docs/md-engine.md) |
+| Ensembles | NVE, NVT (Nose–Hoover chain) and, for bulk runs, NPT (the same chain + stochastic cell rescaling with molecular scaling: isotropic, semi-isotropic or anisotropic, fixed axes; explicit-k Ewald or PME). EDL runs stay NVT | [MD engine](docs/md-engine.md#npt) |
+| Pressure and virial | Molecular virial as the exact strain derivative of the energy at fixed induced dipoles; pressure per axis and per term; bulk dispersion tail correction | [MD engine](docs/md-engine.md#pressure) |
 | Polarizable force field | Induced point dipoles with Thole damping. The SCF uses PCG with a predicted start. Lone-pair fields can be damped. | [Polarization](docs/polarization.md) |
 | Long-range dipole–dipole term | Full dipole Ewald on top of the APPLE&P-styled short range. It is on by default for slab runs and corrects the slab's missing depolarization field. | [Polarization](docs/polarization.md) |
-| Electrostatics | Explicit-k Ewald (the bulk default), smooth PME, slab (2D) Ewald with the planar correction | [Electrostatics](docs/electrostatics.md) |
+| Electrostatics | Smooth PME (the default), the reference's explicit-k Ewald (`--kspace explicit`), slab (2D) Ewald with the planar correction | [Electrostatics](docs/electrostatics.md) |
 | Constant-potential electrodes | Gaussian electrode charges solved every step (exact or damped) and coupled to the induced dipoles. Adds a voltage ramp and the slab dispersion correction. | [Constant potential](docs/constant-potential.md) |
 | Electrode-run outputs | Electrode charges, time-averaged Poisson and density profiles, raw profile sums, DCD trajectory | [Constant potential](docs/constant-potential.md) |
 | EDL benchmarks and consistency checks | The potential across the cell, the electrode charge, timings, and a table of the electrostatic and energy checks | [Constant potential](docs/constant-potential.md#benchmarks-and-consistency-checks) |
 | Analysis tools | Join segments (`merge_segments`), check a running EDL run (`edl_check`), find the field the dipoles feel (`felt_field`), redraw the figures in these docs (`docs_figures`) | [Analysis tools](docs/analysis-tools.md) |
-| ML interatomic potentials | UMA (fairchem) or a mock backend, in a separate process. It can run alongside the PFF (polarizable force field) for comparison, or drive the dynamics. Also MLIP-only MD on lone-pair-free systems. | [MLIP](docs/mlip.md) |
+| ML interatomic potentials | UMA (fairchem), MACE (mace-torch) or a mock backend, in a separate process. It can run alongside the PFF (polarizable force field) for comparison, or drive the dynamics. Also MLIP-only MD on lone-pair-free systems. | [MLIP](docs/mlip.md) |
 | Restarts | Restart input directories in the same format as the inputs, written periodically | [Inputs and outputs](docs/inputs-and-outputs.md) |
 | Self-test and profiler | Forces against autodiff, thermostat and torsion against the reference; per-phase GPU timing | [Testing and performance](docs/testing-and-performance.md) |
 
@@ -108,7 +109,7 @@ python -m gomd.main_scan --input-dir ./md-input3 --ref-dir ./pkg \
 ```
 
 ```bash
-# MLIP-only MD on a lone-pair-free system (mock backend; use --mlip uma for UMA)
+# MLIP-only MD on a lone-pair-free system (mock backend; --mlip uma for UMA, --mlip mace for MACE)
 python -m gomd.mlip_md --input md-input2/sphere_2000.xyz --mlip mock --steps 200
 ```
 
@@ -181,7 +182,7 @@ pure JAX on the GPU. The MLIP server is a separate process that imports nothing 
 - [Electrostatics](docs/electrostatics.md): Ewald, PME, slab Ewald
 - [Constant potential](docs/constant-potential.md): electrode cells, outputs, production workflow
 - [Analysis tools](docs/analysis-tools.md): merge_segments, edl_check, felt_field, profile sums
-- [MLIP](docs/mlip.md): UMA and mock potentials, comparison, MLIP-only MD
+- [MLIP](docs/mlip.md): UMA, MACE and mock potentials, comparison, MLIP-only MD
 - [Testing and performance](docs/testing-and-performance.md): self-test, profiler, check scripts,
   timings
 - [GOMD_DOCUMENTATION.md](GOMD_DOCUMENTATION.md): the full technical record, with design notes,

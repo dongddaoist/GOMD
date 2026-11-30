@@ -1,13 +1,17 @@
 """Shared setup for the gomd.tests diagnostics: the MD step exactly as main_scan
 builds it (PCG + predicted start, drift rebuilds, per-step rcut compaction,
-shared k-space pass, SHAKE 1e-12)."""
+shared k-space pass, smooth PME 1 A / order 6 unless kspace='explicit', SHAKE 1e-12)."""
 from __future__ import annotations
 
 
 def build_md(input_dir, ref_dir, polarizable=True, tolpol=1e-8, ensemble='nve', dt=None,
-             skin=1.0, rebuild_every=100, scf_max_iter=300, rtaper=None):
+             skin=1.0, rebuild_every=100, scf_max_iter=300, rtaper=None, precision='mixed',
+             pair_stride=32, kspace='pme', pme_spacing=1.0, pme_order=6):
     """Returns a dict: D, Dj, E (ensemble data), parts, run (lax.scan runner),
-    carry0, nhc (params or None), recip, capacity, cut_capacity."""
+    carry0, nhc (params or None), recip, capacity, cut_capacity. precision,
+    pair_stride, kspace ('pme' or 'explicit': mdrun.params kmax), pme_spacing and
+    pme_order: main_scan's --pol-precision, --pair-stride, --kspace, --pme-spacing
+    and --pme-order (its defaults)."""
     import jax, jax.numpy as jnp
     import numpy as np
     from gomd.main_scan import build_Dj
@@ -25,7 +29,13 @@ def build_md(input_dir, ref_dir, polarizable=True, tolpol=1e-8, ensemble='nve', 
     nat = D['nat']; E = D['ensemble']
     Dj = build_Dj(D); Dj['con']['tol'] = 1e-12
     kxn, kyn, kzn = build_kvectors(D['box'], *D['klimit'])
-    recip = make_recip(D['box'], D['q'], kxn, kyn, kzn, D['alpha'])
+    if kspace == 'pme':
+        from gomd.forces.pme import make_recip_pme
+        recip = make_recip_pme(D['box'], D['q'], D['alpha'], spacing=pme_spacing, order=pme_order)
+    elif kspace == 'explicit':
+        recip = make_recip(D['box'], D['q'], kxn, kyn, kzn, D['alpha'])
+    else:
+        raise ValueError(f'kspace {kspace!r}: pme or explicit')
     kx, ky, kz = jnp.asarray(kxn), jnp.asarray(kyn), jnp.asarray(kzn)
     ewself = self_energy(D['q'], D['alpha'])
     ii_h, jj_h = build_neighbor_pairs(np.asarray(D['x']), D['box'], D['rcut'], skin=skin,
@@ -41,13 +51,14 @@ def build_md(input_dir, ref_dir, polarizable=True, tolpol=1e-8, ensemble='nve', 
         if rtaper is not None:
             D['pol_data']['rtaper'] = float(rtaper)     # dipole-dipole taper on if < rcut
         pol_fn = make_polarization_fn(D, kx, ky, kz, scf_max_iter=scf_max_iter, solver='pcg',
-                                      recip=recip)
+                                      recip=recip, precision=precision)
     nhc = (nhc_mod.make_nhc_params(E['Tset'], E['ndof'], E['nnos'], E['qfreq'], D['dt'])
            if ensemble == 'nvt' else None)
     parts = make_md_step(Dj, kx, ky, kz, ewself, exclusions_to_flat(D['excl_set'], nat), capacity,
                          rebuild_every, float((D['rcut'] + skin) ** 2), polarization_fn=pol_fn,
                          use_aspc=polarizable, nhc_params=nhc, natreal=E['natreal'],
-                         skin=skin, drift_rebuild=True, cut_capacity=cut_capacity, recip=recip)
+                         skin=skin, drift_rebuild=True, cut_capacity=cut_capacity, recip=recip,
+                         pair_stride=pair_stride)
     x0 = jax.jit(parts['place_dummies'])(Dj['x'])
     ii, jj, cnt = parts['rebuild'](x0)
     x0, pe0, f0, comps0, mu0 = jax.jit(parts['force_fn'])(x0, ii, jj)
@@ -58,7 +69,7 @@ def build_md(input_dir, ref_dir, polarizable=True, tolpol=1e-8, ensemble='nve', 
     carry0 = parts['init_carry'](S0, x0, ii, jj, cnt, mu, pe0, f0)
     return {'D': D, 'Dj': Dj, 'E': E, 'parts': parts, 'run': make_runner(parts['scan_body']),
             'carry0': carry0, 'nhc': nhc, 'recip': recip, 'capacity': capacity,
-            'cut_capacity': cut_capacity}
+            'cut_capacity': parts['cut_capacity']}
 
 
 def molecules(D):

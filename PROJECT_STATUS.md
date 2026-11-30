@@ -39,6 +39,7 @@ cold. Technical detail lives in `GOMD_DOCUMENTATION.md`.
 | M4 performance | on-device neighbor list, `lax.scan` loop, fp32 `segment_sum` pair kernel, PCG + predicted SCF start, PME |
 | M5 ensembles + MLIP | NVT (Nose–Hoover chain) matching the reference; MLIP provider (UMA via fairchem, own process; validated on a Colab L4); PFF/MLIP comparison; Colab runner; `gomd.selftest` |
 | M6 constant potential (P0–P3) | fixed electrodes, slab Ewald (EW3DC), PME, constant-potential charges, coupled to the induced dipoles; see OPEN 1b |
+| Task 4 virial + NPT (N0–N2, 2026-11-27/28) | molecular virial (strain derivative at fixed dipoles), pressure, bulk dispersion tail; C-rescale NPT for bulk runs (EDL stays NVT); compressibility from ⟨δV²⟩ = dP/dV; see OPEN 2 |
 
 Speed on the RTX 5070 Laptop GPU (2026-11-17 to 11-19; the GPU has two clock
 states, so compare runs made back to back):
@@ -988,11 +989,238 @@ errors.
        - species density profiles and Zn²⁺ solvation at the negative
          electrode;
        - block-averaged errors (5 blocks of 600 ps).
-2. **NPT.** Refused: the reference barostat is fed an invalid pressure (pair
-   virial set equal to the pair energy; bonded, SHAKE-constraint and
-   lone-pair virials missing; Ewald virial never reset). A correct virial,
-   from autodiff of E with respect to a box strain plus the constraint virial,
-   is the prerequisite.
+2. **Virial and NPT (task 4, requested 2026-11-27).** Compute the virial
+   (pressure tensor) and add NPT as a new `--ensemble npt`. EDL runs
+   (electrodes, slab, constant potential) stay NVT. The user used a
+   Nosé–Hoover barostat before and is open to others.
+   - **State of the code** (survey 2026-11-27):
+     - The box is a setup-time constant. It is not in the scan carry. The
+       explicit-k and PME k-space factors (V, 2π/L, grid moduli), the
+       polarization parts (`box`, `el`), slab dispersion and the
+       constant-potential matrices all bake it into closures. Only the pair
+       kernels take `box` as an argument.
+     - Lone-pair offsets are fixed lengths, so they do not scale with the box.
+     - SHAKE acts on positions only (no RATTLE). Its combined-force formula
+       assumes plain velocity Verlet.
+     - Neither GOMD nor the reference applies a bulk dispersion tail
+       correction. The reference declares `ptrunc`, but it stays 0.
+     - The reference NPT is an anisotropic MTK (log-box) barostat with a
+       Nose–Hoover chain. It is fed an invalid pressure:
+       - the pair virial is set to the pair energy;
+       - the bonded, SHAKE and lone-pair virials are missing;
+       - the Ewald tensor is never reset;
+       - the polarization virial is scalar and lacks the k-space Q–μ part;
+       - the pressure is stale by half a step.
+       Its Ewald and exclusion tensors (pkg/ewald.py:214-235, 314-323) are
+       usable analytic references.
+     - `mdrun.params` line 4 holds Pfix (atm), the rescale and average flags
+       and OmegaW (1/fs). md-input asks for isotropic coupling at 1 atm. The
+       loader exposes none of these.
+   - **Proposed design.**
+     - **Virial from a strain derivative.** Take jax.grad of an fp64
+       potential energy U(x, box) with respect to a 3×3 strain, at fixed
+       induced dipoles. That is exact for the variational polarization energy
+       at convergence (Hellmann–Feynman), and the lone pairs are placed inside
+       U. It covers every bulk term without per-term formulas: pair, bonded,
+       explicit-k reciprocal, exclusion correction and polarization, including
+       the k-space Q–μ term and lone-pair damping. Each term is also checked
+       against an analytic tensor or finite differences.
+     - **Molecular virial and molecular scaling.** The strain moves molecular
+       centres of mass; bond vectors and lone-pair offsets stay as they are.
+       So SHAKE needs neither a constraint virial nor re-constraining after a
+       box move. The kinetic part uses the centre-of-mass kinetic energy. The
+       atomic virial, with the SHAKE constraint term, is computed for the
+       comparison check only.
+     - **Barostat, to be chosen by the user.**
+       - Recommended: **stochastic cell rescaling, "C-rescale"** (Bernetti &
+         Bussi, JCP 153, 114107 (2020)), isotropic first.
+         - It samples the NPT ensemble correctly, including volume
+           fluctuations, and relaxes fast without oscillation.
+         - It keeps the existing Nose–Hoover chain thermostat.
+         - It needs the pressure only every `--pcouple-every` steps
+           (default 10), and its effective energy gives a conservation check.
+       - Alternative: **Nosé–Hoover (MTK) barostat**, as in the reference.
+         - It is deterministic, with a barostat momentum and mass W.
+         - It needs the pressure every step and a reworked integrator
+           (coupled chain and barostat, exp-scaled drift).
+         - The positions-only SHAKE and its combined-force formula must be
+           redone for the box velocity.
+     - **The box joins the step state for bulk runs.** The explicit-k factors
+       are recomputed from it each step; the integer k set does not depend on
+       the box. Polarization, bonded, lone-pair, SHAKE and neighbor code take
+       the traced box.
+     - **Neighbor-list trigger.** Add the cumulative scaling since the last
+       build to the drift test: compression brings pairs in by
+       (1 − μ)·rlist. The in-cut capacity margin of 1.10 (about 3 % linear
+       compression) stays an option.
+     - **Restart and trajectory** write the current box (DCD per frame).
+     - **Log:** P (atm) at each print step, plus V and density in NPT. NPT
+       adds the barostat's conserved quantity.
+     - **Refusals:** NPT with electrodes, slab or constant potential ("EDL
+       stays NVT"), with an MLIP (fixed cell in the server), with
+       `--reference-parity`, and with `--kspace pme` until a later phase.
+     - **`--ensemble auto`** with `npt` in `mdrun.params` uses GOMD's NPT
+       with Pfix (atm) and the isotropy flags. The loader exposes Pfix,
+       OmegaW and the flags.
+   - **Phases** (each validated before the next, with the user's go-ahead):
+     - **N0 — the box in the step state, no physics change.**
+       - Bulk classical and polarizable NVE/NVT trajectories must be
+         identical to the current code to round-off over 1,000 steps.
+       - ms/step unchanged within 2 %.
+       - EDL runs untouched.
+     - **N1 — virial and pressure** (all bulk ensembles; `--pressure-every`).
+       - The molecular-virial trace against finite-difference dU/dV under
+         molecular scaling (classical and polarizable `md-input`; target
+         relative 1e-6).
+       - The pair and Ewald tensors against r⊗f and the reference's analytic
+         Ewald tensor.
+       - Molecular and atomic pressures agree on average over 20 ps of NVT.
+       - Cost per pressure evaluation.
+     - **N2 — the barostat (isotropic) and `--ensemble npt`.**
+       - Options: `--pressure` (atm), `--tau-p` (ps), `--compressibility`,
+         `--pcouple-every`.
+       - Checks on `md-input` NPT at 1 atm, 296 K, classical and polarizable:
+         ⟨P⟩ = P0 within error; a stable density; the conserved-quantity
+         drift; and the compressibility from ⟨δV²⟩, which must not depend on
+         τ_p (two runs).
+       - Restart round trip with the current box; timing overhead.
+     - **N3 (optional)** — anisotropic or semi-isotropic coupling, PME in NPT,
+       and the other barostat if the user wants both.
+   - **Decisions (the user, 2026-11-27):**
+     1. Barostat: **C-rescale** (isotropic first). MTK is not planned unless
+        asked for.
+     2. **Bulk dispersion tail correction, on by default.**
+        - It is the standard C6 correction to energy and pressure for the
+          truncated vdW, using the C6 terms the slab correction already uses.
+        - `--dispersion-tail on|off`; on for bulk runs, never with a slab
+          (which has its own correction).
+        - It goes into N1: the energy and pressure terms, checked against a
+          direct numerical integral of the C6 tail. The log reports it apart.
+        - It also changes the logged PE of bulk NVE/NVT runs by a constant
+          (V fixed). `--dispersion-tail off` restores reference parity, and
+          `--reference-parity` turns it off.
+   - **N0 done 2026-11-27** (GOMD_DOCUMENTATION.md §4.39). The box can live in
+     the step state (`make_md_step(dynamic_box=True)`, driver
+     `--dynamic-box`, bulk only).
+     - The k-space factors, polarization stages, classical forces, lone pairs,
+       SHAKE and the neighbor list take a traced box.
+     - The default path is unchanged in code. GPU trajectories differ from
+       the old code only within the GPU's own run-to-run noise (0.0007–0.004
+       kcal/mol in PE after 1,000 steps).
+     - On the CPU, `--dynamic-box` gives identical rows.
+     - Timing is unchanged (6.3, 31.4 and 94 ms/step for classical,
+       polarizable and EDL), and the self-test passes 15/15.
+   - **N1 done 2026-11-28** (GOMD_DOCUMENTATION.md §4.40). New `gomd/virial.py`.
+     - **Virial:** the molecular virial is the forward-mode strain derivative of
+       an fp64 U(x, box) at fixed dipoles. The polarization field uses the exact
+       erfc for it.
+     - **Driver options:**
+       - `--pressure-every N` adds the log column `P_atm` and
+         `<out>_pressure.csv`;
+       - `--pressure-check` adds the atomic pressure with the SHAKE virial;
+       - `--dispersion-tail auto|on|off`: on for bulk, E_tail −105.08
+         kcal/mol in PE, P_tail −139.2 atm on `md-input`.
+     - **Checks** (`gomd/tests/check_virial.py`, all pass):
+       - against central differences of the step energy: 8e-8 classical;
+         6e-6 polarizable, 1.2e-7 with the exact erfc;
+       - the molecular/atomic identity: exact (4e-16);
+       - pair r ⊗ f and the reference's Ewald tensor: 2e-14 and 2e-15;
+       - tail against quadrature: 6e-8.
+     - Self-test 17/17 (new check 9).
+     - **Cost:** 11.6 / 38 ms per sample (classical / polarizable, three
+       axes), 4.8 / 17.4 ms for the trace alone; +4 % at every 50 steps.
+     - **Molecular vs atomic pressure, 20 ps NVT** (296 K, from equilibrated
+       restarts): +2.5 ± 1.0 atm classical, +3.0 ± 1.0 polarizable (P about
+       −175 and −136 atm). At dt = 1 fs it is +11.3 ± 0.5, so it grows as dt²:
+       velocity Verlet biases the atomic route's fast internal modes, which
+       the molecular route does not see. Extrapolated to dt → 0: −0.4 ± 1.1.
+     - The atomic and affine bonded virial comes from the bonded forces
+       (Σ dᵢFᵢ): the jvp of the bend/torsion energy gave NaN once in 4,000
+       samples at 1 fs.
+   - **N2 done 2026-11-28** (GOMD_DOCUMENTATION.md §4.41), at the user's
+     "Yes, start N2". New `gomd/barostat.py`.
+     - **Barostat:** isotropic C-rescale (paper Eq. 5 in ε = ln V, Itô; the
+       V form's kT/V term cancels).
+       - Every `--pcouple-every` steps (10) the molecular virial trace gives
+         P_int at the end of the step.
+       - The move is applied in the next step after the drift, before the force.
+       - Molecular scaling (`virial` `scale`): rigid molecules, centres of mass
+         and box × α, centre-of-mass velocities / α.
+       - Coupling schedule and noise keyed by the absolute step, so restart
+         segments continue one sequence. Restart `Time` is now written to 6
+         decimals.
+     - **Neighbor list:** the build positions scale with the box; the drift
+       trigger is lowered by (1 − α_cum) r_list / 2 under compression.
+     - **Driver:** `--ensemble npt` (and `auto` with NPT in `mdrun.params`,
+       isotropic Pfix), `--pressure`, `--tau-p` (1 ps), `--compressibility`
+       (4.5e-5/atm), `--pcouple-every`, `--barostat-seed`, `--barostat-check`
+       (H_npt).
+       - Log `V_A3 rho P_atm [H_npt]`, `<out>_npt.csv`. Restart and DCD carry
+         the current box.
+       - Refused with electrodes, MLIP, PME, `--dipole-lr on`,
+         `--reference-parity`, `--no-drift-rebuild`.
+     - **Tools:** `gomd/tools/npt_stats.py`, `gomd/tests/check_barostat.py`,
+       `gomd/tests/check_npt_run.py`; self-test check 10 (19/19).
+     - **Checks:**
+       - molecular scaling exact (7e-15 Å);
+       - the C-rescale step samples a toy's exact NPT distribution at three
+         (τ_p, β_T), and a kT/V control fails at z +34;
+       - forced compression: 0 pairs missed with the trigger term, 149k
+         without;
+       - restart round trip: V tracks to < 0.001 Å³ over 200 steps;
+       - every recorded move's noise recovered to 2e-6.
+     - **Classical `md-input`, 1 atm, 296.15 K:**
+       - the input box shrinks 6 % (in tension at 296 K);
+       - ρ 1.2507 / 1.2468 g/cm³ at two couplings 4× apart;
+       - compressibility from ⟨δV²⟩ 1.21e-4 and 1.31e-4/atm, against
+         1.28e-4 ± 0.10e-4 from dP/dV of NVT at ±2 % volume;
+       - ⟨P_int⟩ +11 ± 6 and −1 ± 4 atm;
+       - H_npt −0.03 to −0.04 kcal/mol/ps.
+     - **Polarizable `md-input`** (tolpol 1e-8), 60 ps:
+       - ⟨P_int⟩ −0.1 ± 6.8 atm, ρ 1.2621 g/cm³ (not converged: still contracting;
+         about 1.276 after 30 ps more with PME, N3);
+       - H_npt +0.68 kcal/mol/ps, the tolpol-1e-8 drift of NVT (+0.76);
+       - noise recovered to 1.5e-6.
+     - **Cost:** +10 % classical, +8 % polarizable per step (+19 / +15 % with
+       the check).
+   - **N3 done 2026-11-28** (GOMD_DOCUMENTATION.md §4.42), at the user's
+     "Yes, start N3". The MTK barostat was not asked for and is not built.
+     - **Coupling:** `--pcouple isotropic|semiisotropic|anisotropic` and
+       `--pcouple-fixed AXES`, under one hydrostatic P0.
+       - A group of n_g axes moves by dε_g = −(n_g β_T/3τ_p)(P0 − P_g) dt +
+         sqrt(2 n_g kT β_T/(3Vτ_p)) dW, derived from the flat measure on the
+         lengths. n_g = 3 is Eq. 5; {x y}, {z} is the paper's 9a/9b.
+       - The virial costs one forward-mode tangent per group.
+       - `mdrun.params` rescale flags F become fixed axes.
+       - The run stops if a length falls below 2 r_list: a liquid's shape is
+         free under these modes.
+     - **PME in NPT and in the pressure:** `pme.tables(x, box=)` recomputes the
+       influence function and the grid scaling from the box; the grid stays.
+       `--dipole-lr on` stays refused.
+     - **Checks:**
+       - `check_barostat`: the group toy reproduces the exact length
+         distributions (with the Jacobian ℓ^(n−1)) for every mode; per-axis
+         scaling exact; PME at a traced box = a rebuilt pass; the PME virial =
+         finite differences to 5e-10.
+       - Self-test check 8c (20/20).
+       - `check_npt_run` per group.
+     - **Runs** (classical `md-input`, 1 atm, 100 ps each, from the N2 end):
+       - semi-isotropic: ρ 1.2508, P_xy +13 ± 10, P_z +7 ± 14 atm, Lx/Lz →
+         1.032;
+       - anisotropic: ρ 1.2540, P_x/P_y/P_z within 1σ of 1 atm, Lx/Lz → 0.895
+         (a liquid's free shape);
+       - PME isotropic: ρ 1.2487, β_T 1.31e-4/atm;
+       - H_npt −0.035 to −0.043 kcal/mol/ps in all three;
+       - noise recovered to ≤ 2e-6 everywhere.
+     - **Polarizable PME** (30 ps): ρ 1.2765. N2's explicit-k polarizable
+       density (1.2621) had not converged; its volume was still falling. PME
+       and kmax 7 differ by only 5.6 atm on one configuration.
+     - **Cost** (ms/step):
+       - classical NVT 6.65; NPT isotropic 7.3, semi-isotropic 7.6, anisotropic
+         7.85; PME NVT 6.6, PME NPT 6.95;
+       - polarizable NVT 25.4, NPT 27.2, PME NVT 23.85, PME NPT 25.05.
+   - **Next:** task 4 is complete unless the user wants more (for example the
+     MTK barostat, or surface tension in the semi-isotropic mode).
 3. **Contracting SCF solver.** Converged E_pol needs tolpol ≈ 1e-8 (about 12
    Jacobi iterations instead of 4). ASPC warm starts would cut that, but are
    unsafe with the Jacobi step-change test. The reference's own warm-start
@@ -1059,6 +1287,207 @@ there, and copies md-output/ back.
 ---
 
 ## Change log
+
+### 2026-11-29 — smooth PME is the default k-space sum, bulk included
+At the user's "PME as default and make it still support explicit k" (doc §4.47).
+- `--kspace auto` = PME 1.0 Å / order 6 everywhere. Explicit-k comes with `--kspace explicit`,
+  with `--reference-parity`, or in a run without electrodes when `--kmax` is given.
+- The bulk log line names the way back to explicit-k. The test helpers (`build_md`, `trace_step`,
+  `profile_step`) default to PME too.
+- Initial PE on `md-input`: classical 3314.5213 (explicit 3309.3696, parity 3414.4507);
+  polarizable at 1e-8 −3735.0505 (explicit −3735.6122).
+- Checked: NPT, pressure, the EDL cell, `--kmax`, the parity refusal, `check_restart` ALL OK,
+  selftest 21/21. Docs updated. `GOMD_colab.ipynb` not edited. Nothing committed.
+
+### 2026-11-29 — bulk k-space re-timed: PME against explicit k
+At the user's "Re-time PME vs explicit k" (doc §4.46).
+- Accuracy against PME 0.5 Å / order 8 (new `gomd/tests/kspace_bulk.py`, equilibrated
+  `md-input`): the default explicit 7/7/7 is off by −8.07 kcal/mol in E_recip and +11.15 in
+  E_pol, with a total-force error of 0.015 rms / 0.14 max kcal/mol/Å. PME 1.0 Å / order 6 is
+  off by about 0.001 kcal/mol and 1e-4 kcal/mol/Å.
+- ms/step, alternated: classical 5.1 → 3.6 (−29 %), polarizable 14.9 → 13.2 (−11 %) with PME
+  1.0 Å / order 6. Coarser order-8 grids are as accurate but not faster.
+- NVE drift with PME: polarizable +0.97 (explicit +1.11), classical 1 fs −0.109 (−0.133).
+- `trace_step` takes `--kspace`, `--pme-spacing`, `--pme-order`.
+- The default was not changed in this step (explicit k in bulk, the user's choice of 11-19);
+  the next entry switches it at the user's request. Nothing committed.
+
+### 2026-11-29 — speed-ups 3 and 4: fp32 polarization pair kernels, strided pair order
+At the user's "Yes, 3 and 4" (doc §4.45).
+- **Strided slot order** of the per-step compacted pair list (`main_scan --pair-stride`, default
+  32): a GPU warp now scatters into 32 different atoms instead of one. Same pairs, new order.
+- **fp32 polarization pair kernels with fp64 sums** (`--pol-precision mixed`, default; `fp64`
+  and stride 1 with `--reference-parity`). fp64 differences, fp32 per-pair math, fp64 per-site
+  sums; PCG, energy and k-space stay fp64.
+- **Item 4 changed shape.** Fusing the last SCF product with the force pass is not worth it: the
+  forces need the final dipoles, which exist only after that product's reduction. Instead the
+  geometry pass precomputes four induced-force coefficients, and the force pass reads them.
+- Against fp64: forces 9.5e-7, dipoles 3.7e-7 of the largest, E_pol 8e-6 kcal/mol (new selftest
+  check 6b, 21/21). NVE drift unchanged (+1.11 vs +1.13 at 0.5 fs, +1.57 vs +1.60 at 1 fs,
+  EDL +0.183 vs +0.184 kcal/mol/ps).
+- ms/step, alternated: md-input polarizable 22.9 → 15.5–16.8 (−30 %), NPT/PME 23.8 → 15.6–17.4,
+  classical 5.5 → 5.1, EDL with long-range dipoles 92.0 → 68.4 (38.0 h per ns), EDL classical
+  unchanged.
+- New `gomd/tests/bench_pol_mixed.py`, `gomd/tests/kernel_prof.py`. Nothing committed.
+
+### 2026-11-29 — speed-ups 1–3: command buffers default, 1 fs on md-input, GPU neighbor list for MACE
+The user chose items 1 and 2 first, then the GPU neighbor list (doc §4.44).
+- **Command buffers.** New `gomd/xla_flags.py`; `main_scan --xla-command-buffers auto|on|off`
+  (default `auto` = on for jaxlib ≥ 0.12). Every mode ends in the same state as without them.
+  Gains: classical NVT −8 %, NPT −6 %, polarizable NVT and NPT/PME −4 %, EDL classical −2 %, EDL
+  polarizable −0.6 %.
+- **1 fs on md-input** (every bond rigid).
+  - Drift: classical NVE −0.131 vs −0.050 kcal/mol/ps; polarizable +1.60 vs +1.13.
+  - SCF 2.45 vs 2.34 products per step; 0 missed pairs.
+  - NVT pressure and PE agree within error.
+  - Wall time per ps halves (classical 5.9 s, polarizable 23.6 s).
+  - The input's 0.5 fs is unchanged (`--dt 1.0`). `main_scan` warns for dt > 0.5 fs with
+    flexible bonds (md-input3: 11,280, 6,400 to H).
+- **GPU neighbor list for MACE** (`gomd/mlip/server.py: gpu_neighborhood`, default on CUDA,
+  `+cpunl` for mace's).
+  - The same edges as mace's list; forces within 1.6e-14 in fp64.
+  - MPA-0 medium 74.8–77.0 ms/step (CPU list 87.5, OpenMM-ML 87.2–89.7); OMAT-0 small 60.0–62.8
+    (OpenMM-ML 73.4–73.5). So GOMD is 13–18 % faster than OpenMM-ML with the same model.
+- Selftest 20/20. Nothing committed.
+
+### 2026-11-29 — MACE backend and the MLIP rows of the OpenMM comparison
+At the user's "Yes, install" (PyTorch and MLIP packages):
+- **New env `mlip` in WSL:** PyTorch 2.12.1 (CUDA 12.9), OpenMM 8.5.2, openmm-torch 1.5.1,
+  openmm-ml 1.7, mace-torch 0.3.17, cuEquivariance 0.14. OpenMM 8.6's openmm-torch needs CUDA 13,
+  which driver 577.03 does not support. The `gomd` and `openmm` envs are untouched.
+- **UMA not run locally:** there is no Hugging Face login in WSL.
+- **Code:**
+  - `gomd/mlip/server.py` has a `mace` backend. It calls the raw model directly, as OpenMM-ML
+    does; `+ase` in the settings goes through mace's ASE calculator instead. Settings: `default`,
+    `fp64`, `cueq`, `cueq-fp64`.
+  - Each eval reply carries the model's own time, and `mlip_md` reports it.
+  - `--mlip mace` in `mlip_md` and `main_scan`; the default model depends on the backend.
+  - `gomd/tests/check_mace_routes.py`, plus `benchmarks/openmm/omm_ml_mace.py` and
+    `mace_breakdown.py`.
+- **Checks (2,002-atom cluster):**
+  - fp64 forces = −∇E to 4.2e-4 / 5.4e-4 kcal/mol/Å;
+  - direct = ASE route to 1e-12 in energy and 1.3e-8 in force;
+  - GOMD and OpenMM-ML agree on the initial energy to fp32 rounding;
+  - selftest 20/20.
+- **Results** (ms/step at 0.5 fs, float32 with cuEquivariance, alternated):
+  - MACE-MPA-0 medium: GOMD 90.3 / 93.2, OpenMM-ML 87.6 / 92.8;
+  - MACE-OMAT-0 small: GOMD 75.5–79.2, OpenMM-ML 74.4–74.7;
+  - through the ASE route GOMD took 95.5;
+  - so with an MLIP the two engines are at parity: the model and mace's CPU neighbor list are
+    over 98 % of the step in both.
+- **The two laptop crashes this day were the benchmark, not updates.**
+  - Both were bugcheck 0x20001 (HYPERVISOR_ERROR), at 11:01 and 13:45, each within a minute of
+    OpenMM-ML starting MACE on the 7,400-atom box.
+  - That box needs 8.2 GiB, and under WSL the excess spills into shared memory.
+  - At the user's request the laptop MLIP work now uses only the 2,002-atom cluster. The
+    benchmark scripts cap PyTorch at 0.85 of the GPU, and the server keeps expandable segments,
+    which fail cleanly instead of spilling.
+- **Not run:**
+  - MACE-OMOL-0 extra-large: about 18 times MPA-0 medium's features per atom, so tens of GiB;
+  - MACE without cuEquivariance (runs out of memory on the cluster);
+  - `main_scan --mlip mace` (md-input is 7,400 atoms).
+
+### 2026-11-29 — head-to-head with OpenMM 8.6.1 on the RTX 5070 laptop
+At the user's request: OpenMM installed in its own WSL env (`openmm`; GOMD's env untouched).
+- New `benchmarks/openmm/`: export scripts (gomd env), `omm_port.py` (an OpenMM port of GOMD's
+  classical model, matching its energy to 2e-5), and the batch.
+- Results (docs/testing-and-performance.md, "GOMD against OpenMM on the same GPU"), ms/step at
+  0.5 fs:
+  - classical `md-input`: GOMD 6.6, OpenMM 1.16;
+  - polarizable: GOMD APPLE&P 25.5, OpenMM induced dipoles 5.9, Drude 1.2;
+  - EDL fixed-charge constant potential: GOMD 16.55, OpenMM 3.17;
+  - EDL polarizable: GOMD 69 / 93, OpenMM Drude 9.4;
+  - induced dipoles with constant potential: refused by OpenMM.
+- Profile: gathers and scatters dominate; 2.1–2.7 ms/step of launch gaps.
+- XLA command buffers cut the step by 15 % (classical) and 6 % (polarizable), same trajectories.
+  Not yet the default.
+- MLIP: not measured locally (no PyTorch or MLIP installed). Done later the same day (entry
+  above: MACE, parity with OpenMM-ML).
+
+### 2026-11-28 — task 4, N3: coupled box lengths, PME in NPT
+**Code:**
+- `barostat.coupling_groups`, `make_crescale(coupling=, fixed=)`: the group
+  equation; a (G,) noise draw for several groups.
+- `virial.virial(dirs=)`: one forward-mode tangent per group.
+- `make_md_step`: per-group and per-axis barostat state, and a switch branch
+  per group. `forces/pme.py`: `tables(x, q, box=)`, with the factors from the
+  box.
+- PME refusals lifted for bulk runs (in the virial, the step and the driver).
+- Driver:
+  - `--pcouple`, `--pcouple-fixed`;
+  - `mdrun.params` rescale flags become fixed axes;
+  - per-group CSV columns, box lengths to 8 decimals;
+  - a stop when a box length falls below 2 r_list.
+- Tools: `check_npt_run --pcouple/--pcouple-fixed`; `npt_stats` adds groups and
+  the box shape.
+- `check_barostat` 2b, 2c and 4; self-test check 8c (20 checks).
+
+**Docs:**
+- md-engine.md: the "Coupling of the box lengths" subsection and its validation;
+  PME in pressure and NPT.
+- inputs-and-outputs.md, getting-started.md, electrostatics.md,
+  testing-and-performance.md, analysis-tools.md, README.
+- GOMD_DOCUMENTATION.md §4.42.
+- The N2 polarizable density is marked as not converged.
+
+### 2026-11-28 — task 4, N2: C-rescale barostat, `--ensemble npt`
+**Code:**
+- New `gomd/barostat.py` (`make_crescale`, `crescale_delta`, density and
+  compressibility helpers).
+- `virial.make_virial` gains `scale`, the molecular scaling of the move.
+- `make_md_step(barostat=, baro_nb_bound=)`:
+  - the move between the drift and the force;
+  - `carry['baro']`;
+  - the compression term in the drift trigger;
+  - one virial evaluation per step through `lax.switch`;
+  - outputs `vol`, `box`, `p_int`, `hnpt`.
+- Driver: `--ensemble npt` and its options, NPT from `mdrun.params`, the NPT
+  log columns, `<out>_npt.csv`, closing NPT lines. Restart and DCD carry the
+  current box; the pressure CSV takes each sample's volume.
+- Loader: `ensemble` exposes `Pfix`, `box_rescale`, `OmegaW`, `flag4`.
+- `io/restart.py` writes `Time =` to 6 decimals.
+- New `gomd/tools/npt_stats.py`, `gomd/tests/check_barostat.py`,
+  `gomd/tests/check_npt_run.py`; self-test check 10 (19 checks).
+
+**Docs:**
+- md-engine.md: an "NPT" section (barostat, options, outputs, cost,
+  validation) and the restart and option rows.
+- inputs-and-outputs.md: the `mdrun.params` barostat line, the NPT columns,
+  `<out>_npt.csv`, exit codes.
+- analysis-tools.md: `npt_stats`.
+- testing-and-performance.md: check 10, `check_barostat`, `check_npt_run`,
+  NPT cost and scorecard.
+- getting-started.md: the NPT error messages.
+- README: the Ensembles row.
+- GOMD_DOCUMENTATION.md §4.41, plus §1, §2, §4.18, §4.19, §6 and §9.
+
+### 2026-11-28 — task 4, N1: virial, pressure, bulk dispersion tail
+**Code:**
+- New `gomd/virial.py`:
+  - `make_virial` gives the molecular, atomic and affine virial per term as
+    the strain derivative of an fp64 energy at fixed dipoles, plus the kinetic
+    and constraint parts;
+  - `dispersion_tail`.
+- `pol_field._field_pairs_exact`, and `polarization_full` `field_exact`: the
+  SCF field with the exact erfc, for the virial.
+- The loader exports `vdw_A` and `vdw_B`.
+- `make_md_step(disp_tail=, virial=, pressure_every=, pressure_atomic=,
+  pressure_diag=)`: the pressure is sampled inside the scan.
+- Driver: `--pressure-every`, `--pressure-check`, `--dispersion-tail`, the
+  `P_atm` log column, `<out>_pressure.csv`, the initial and closing pressure
+  lines.
+- **The PE of bulk runs now includes E_tail** (−105.08 kcal/mol on
+  `md-input`); `--dispersion-tail off` or `--reference-parity` removes it.
+- New `gomd/tests/check_virial.py`. Self-test check 9 (17 checks).
+
+**Docs:**
+- md-engine.md: a "Pressure" section, the dispersion tail, and the options.
+- inputs-and-outputs.md: the column, the CSV and the summary lines.
+- testing-and-performance.md: check 9 and `check_virial`.
+- README: the feature rows.
+- GOMD_DOCUMENTATION.md §4.40.
+
+(N0, 2026-11-27, the box in the step state: §4.39 and OPEN item 2.)
 
 ### 2026-11-26 — user-facing docs; development record brought up to date
 **Docs (no code changes):**

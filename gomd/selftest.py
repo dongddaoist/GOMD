@@ -21,6 +21,14 @@ Checks (each prints PASS / FAIL):
   8. the shared k-space pass (recip_shared) = the separate ones: classical
      reciprocal energy and force, SCF field, and the k-space Q-mu force in
      closed form vs autodiff
+     (8b: smooth PME = a converged explicit-k sum; 8c, task 4: PME at a traced,
+     changed box = a PME pass built for that box)
+  9. virial (task 4): the molecular virial = central differences of the
+     classical potential energy under molecular scaling, and its reciprocal
+     term under affine scaling = the reference's analytic Ewald tensor
+ 10. barostat (task 4): the molecular scaling keeps the molecules rigid and
+     scales their centres of mass and the centre-of-mass kinetic energy, and the
+     C-rescale step samples the known NPT distribution of a toy (Gaussian in V)
 
 Runs on the CPU by default (it is a correctness test, not a benchmark);
 --gpu runs it on the default JAX backend instead.
@@ -229,6 +237,102 @@ def main(argv=None):
          'Q-mu force': relm(Pm['qmu_grad'](rp_, mu_t), Rc['qmu_grad'](rc_, mu_t))}
     report(f"smooth PME ({Pm['desc']}) = explicit-k 14/14/14", max(d.values()) < 1e-5,
            ', '.join(f"{k} {v:.1e}" for k, v in d.items()))
+    # 8c (task 4, N3): PME at a traced box = a PME pass built for that box (same grid);
+    # every site scales with the box, as the NPT barostat's lengths do
+    bt = box * J([1.012, 0.995, 1.004])
+    xt = x * (bt / box)
+    Pt = make_recip_pme(np.asarray(bt), D['q'], D['alpha'], grid=Pm['grid'], order=8)
+    ra, rb = Pm['tables'](xt, box=bt), Pt['tables'](xt)
+    d8c = {'energy': abs(float(Pm['energy'](ra)) - float(Pt['energy'](rb))) / abs(float(Pt['energy'](rb))),
+           'force': relm(Pm['force'](ra), Pt['force'](rb)),
+           'Q-mu force': relm(Pm['qmu_grad'](ra, mu_t), Pt['qmu_grad'](rb, mu_t))}
+    report("PME at a changed box (traced) = a PME pass built for that box", max(d8c.values()) < 1e-12,
+           ', '.join(f"{k} {v:.1e}" for k, v in d8c.items()))
+
+    # ---- 9. virial (task 4, N1) ----
+    from gomd.main_scan import build_Dj
+    from gomd.virial import make_virial
+    from gomd.species import molecules
+    from gomd.forces.all_forces import compute_all_forces
+    from gomd.forces.ewald import self_energy
+    Dv = build_Dj(D); Dv['use_segsum_pair'] = False           # fp64 pair kernel
+    vir = make_virial(Dv, molecules(D)['mol'], R)
+    # pairs listed only inside rc - 0.02 A: no pair crosses rc at the strains below
+    xn = np.asarray(x); i_n, j_n = np.asarray(ii), np.asarray(jj)
+    dd = xn[j_n] - xn[i_n]; dd -= D['box'] * np.round(dd / D['box'])
+    inner = np.sum(dd * dd, axis=1) <= (D['rcut'] - 0.02) ** 2
+    i2, j2 = J(i_n[inner]), J(j_n[inner])
+    Wm = np.asarray(jax.jit(lambda: vir['virial'](x, box, None, i2, j2, 'molecular'))())
+    anchor = x - vir['offsets'](x, box)
+    ews = self_energy(D['q'], D['alpha'])
+
+    @jax.jit
+    def pe_strained(s):
+        bs = box * (1.0 + s)
+        xs = update_dummy_coords(x + anchor * s, jik, ad, bd, cd, bs, nat)
+        rts = R['tables'](xs, box=bs)
+        return compute_all_forces(xs, Dv, i2, j2, kx, ky, kz, ews,
+                                  recip_ef=(R['energy'](rts), R['force'](rts)), box=bs)[0]
+    dl = 1e-6
+    fd = np.array([-(float(pe_strained(J(np.eye(3)[a] * dl))) - float(pe_strained(J(-np.eye(3)[a] * dl))))
+                   / (2 * dl) for a in range(3)])
+    err = float(np.max(np.abs(fd - Wm.sum(axis=0))))
+    report("virial: molecular strain derivative = central differences of the classical PE",
+           err < 1e-6 * float(np.abs(Wm).max()),
+           f"W_aa {Wm.sum(axis=0).round(4)} vs {fd.round(4)} kcal/mol, max diff {err:.1e} "
+           f"({err / float(np.abs(Wm).max()):.1e} of the largest term)")
+    sys.path.insert(0, args.ref_dir)
+    import ewald as ref_ewald
+    _, _, vt_ref = ref_ewald._reciprocal_space(
+        np.ascontiguousarray(xn.T), nat, np.arange(nat, dtype=np.int64), np.asarray(D['q'], float),
+        float(D['alpha']), np.asarray(D['box'], float).copy(), int(D['klimit'][0]),
+        int(D['klimit'][1]), int(D['klimit'][2]), True)
+    Wa = np.asarray(jax.jit(lambda: vir['virial'](x, box, None, ii, jj, 'affine'))())
+    wr = Wa[vir['names'].index('recip')]
+    dr = float(np.max(np.abs(wr - np.diag(vt_ref))) / np.max(np.abs(wr)))
+    report("virial: reciprocal term (affine strain) = the reference's analytic Ewald tensor", dr < 1e-10,
+           f"{wr.round(4)} vs {np.diag(vt_ref).round(4)} kcal/mol, rel {dr:.1e}")
+
+    # ---- 10. barostat (task 4, N2) ----
+    from gomd.barostat import crescale_delta
+    a_s = 0.99
+    v_in = J(D['v'])
+    x2, v2, b2 = jax.jit(vir['scale'])(x, v_in, box, a_s)
+    d1 = np.asarray(vir['offsets'](x, box)); d2 = np.asarray(vir['offsets'](x2, b2))
+    c1 = np.asarray(x) - d1; c2 = np.asarray(x2) - d2
+    dc = c2 - a_s * c1; dc -= np.asarray(b2) * np.round(dc / np.asarray(b2))
+    K1 = float(jnp.sum(vir['kinetic'](v_in))); K2 = float(jnp.sum(vir['kinetic'](v2)))
+    e_s = max(float(np.abs(d2 - d1).max()), float(np.abs(dc).max()))
+    report("barostat: molecular scaling keeps the molecules rigid and scales their centres",
+           e_s < 1e-9 and abs(K2 * a_s ** 2 / K1 - 1) < 1e-12,
+           f"alpha {a_s}: offsets and centre-of-mass positions within {e_s:.1e} A; "
+           f"K_com x alpha^2 / K_com - 1 = {K2 * a_s ** 2 / K1 - 1:.1e}")
+    # Eq. 5 on a toy with a Gaussian NPT distribution in V (mean Va (1 - kappa P0),
+    # variance kT kappa Va); 500 walkers, h = 1e-3, tau_V = 1/3; a kT/V drift term
+    # would move the mean by ~0.11 (about 25 standard errors)
+    kT_, Va_, kap_, P0_, tau_, beta_, h_ = 1.0, 5.0, 0.1, 1.0, 1.0, 0.3, 1e-3
+    nW_, nS_, nD_ = 500, 40000, 4000
+
+    def _toy_step(c, inp):
+        eps, s1, s2 = c
+        k, key = inp
+        V = jnp.exp(eps)
+        P_int = -(V - Va_) / (kap_ * Va_)
+        R = jax.random.normal(key, eps.shape, jnp.float64)
+        w = k >= nD_
+        return (eps + crescale_delta(P0_, P_int, V, beta_, tau_, h_, kT_, R),
+                s1 + jnp.where(w, V, 0.0), s2 + jnp.where(w, V * V, 0.0)), None
+    zt = jnp.zeros((nW_,))
+    (_, s1t, s2t), _ = jax.jit(lambda ks: jax.lax.scan(
+        _toy_step, (jnp.full((nW_,), np.log(4.5)), zt, zt), (jnp.arange(nS_), ks)))(
+        jax.random.split(jax.random.PRNGKey(7), nS_))
+    mw = np.asarray(s1t) / (nS_ - nD_); mt = float(mw.mean())
+    vt_ = float(np.mean(np.asarray(s2t) / (nS_ - nD_) - 2 * mw * mt + mt * mt))
+    se_m = float(mw.std(ddof=1) / np.sqrt(nW_))
+    m_ex, v_ex = Va_ * (1 - kap_ * P0_), kT_ * kap_ * Va_
+    report("barostat: C-rescale step (Eq. 5) samples a known NPT distribution",
+           abs(mt - m_ex) < 4 * se_m and abs(vt_ / v_ex - 1) < 0.03,
+           f"<V> {mt:.4f} +- {se_m:.4f} (exact {m_ex:g}), var {vt_:.4f} (exact {v_ex:g})")
 
     # ---- 6. SCF solvers: PCG vs Jacobi ----
     if not args.skip_pol and D.get('pol_data') is not None:
@@ -256,6 +360,30 @@ def main(argv=None):
         report("SCF: PCG warm start from a 1%-biased guess, tolpol 1e-8", abs(e_w - e_ref) < 0.1,
                f"energy error {e_w - e_ref:+.5f} kcal/mol after {int(nw)} products "
                f"(Jacobi from the same guess: {e_std(mjw) - e_ref:+.4f} after {int(njw)})")
+
+        # ---- 6b. mixed-precision pair kernels and the strided pair order (2026-11-29) ----
+        from gomd.forces.neighbor_ondevice import compact_pairs, round_capacity
+        rc2_ = (float(D['rcut']) + 0.05) ** 2
+        cap_ = round_capacity(int(ii.size), 32)
+        c1i, c1j, n1 = compact_pairs(x, ii, jj, D['box'], rc2_, cap_)
+        c3i, c3j, n3 = compact_pairs(x, ii, jj, D['box'], rc2_, cap_, stride=32)
+        key = lambda a, b: np.sort(np.asarray(a, np.int64) * nat + np.asarray(b, np.int64))
+        same = int(n1) == int(n3) and np.array_equal(key(c1i, c1j), key(c3i, c3j))
+        tp0 = D['pol_data']['tolpol']; D['pol_data']['tolpol'] = 1e-12
+        p64 = make_polarization_parts(D, kx, ky, kz, scf_max_iter=200, solver='pcg', lp_damping=True)
+        p32 = make_polarization_parts(D, kx, ky, kz, scf_max_iter=200, solver='pcg', lp_damping=True,
+                                      precision='mixed')
+        D['pol_data']['tolpol'] = tp0
+        e64, f64_, m64, _ = jax.jit(p64['compute'])(x, c3i, c3j)
+        e32, f32_, m32, _ = jax.jit(p32['compute'])(x, c3i, c3j)
+        df = float(jnp.max(jnp.abs(f32_ - f64_))) / float(jnp.max(jnp.abs(f64_)))
+        dm = float(jnp.max(jnp.abs(m32 - m64))) / float(jnp.max(jnp.abs(m64)))
+        dE = abs(float(e32) - float(e64))
+        report("polarization: fp32 pair kernels with fp64 sums = fp64; strided pair order = list order",
+               same and df < 1e-5 and dm < 1e-5 and dE < 1e-3,
+               f"same {int(n3)} pairs in both orders: {same}; mixed vs fp64 (tolpol 1e-12, lone-pair "
+               f"damping on): forces {df:.1e}, dipoles {dm:.1e} of their max, E_pol {dE:.1e} kcal/mol "
+               f"(of {float(e64):.2f})")
 
     n_ok = sum(results)
     print(f"\n{n_ok}/{len(results)} checks passed ({time.time()-t0:.0f}s)")

@@ -138,22 +138,48 @@ def build_neighbor_ondevice_count(x, box, rlist2, excl_flat, nat, capacity, tile
     return ((out // nat).astype(jnp.int32), (out % nat).astype(jnp.int32), count)
 
 
-@partial(jax.jit, static_argnames=('capacity',))
-def compact_pairs(x, idx_i, idx_j, box, rc2, capacity):
-    """The listed pairs with r^2 <= rc2 (fp32, round-based min image), in list
-    order, compacted into `capacity` slots padded with (0,0).
+PAIR_STRIDE = 32     # lanes of a GPU warp; see compact_pairs(stride=)
+
+
+def round_capacity(n, stride=PAIR_STRIDE):
+    """n rounded up to a multiple of stride (compact_pairs needs one when stride > 1)."""
+    return -(-int(n) // int(stride)) * int(stride)
+
+
+@partial(jax.jit, static_argnames=('capacity', 'stride'))
+def compact_pairs(x, idx_i, idx_j, box, rc2, capacity, stride=1):
+    """The listed pairs with r^2 <= rc2 (fp32, round-based min image), compacted
+    into `capacity` slots padded with (0,0).
 
     The MD step calls this once per step with rc = rcut + 0.05 A, so every pair
     kernel runs over ~2.9M slots instead of the 4.19M of the rlist capacity.
     Returns ci, cj (capacity,) int32 and n (int64); n > capacity = overflow.
+
+    stride = 1 keeps list order, which is sorted by i: the ~300 partners of an
+    atom sit next to each other, so the 32 threads of a warp scatter into the
+    same atom and the atomic adds serialize. stride = s > 1 (capacity a multiple
+    of s) deals the compacted list round-robin over s blocks: list position p
+    goes to slot (p mod S) s + p // S, S = capacity / s, so neighbouring slots
+    come from s different parts of the list, i.e. from s different atoms.
+    Measured on md-input (RTX 5070, 2026-11-29, kernel time): fp64 T.mu product
+    2.02 -> 1.40 ms, induced forces 4.63 -> 3.26 ms; with fp32 pair math
+    1.40 -> 0.90 and 1.85 -> 1.61 ms. The pair set is the same; only the
+    order, and so the rounding of the sums, changes.
     """
+    if stride > 1 and capacity % stride:
+        raise ValueError(f'capacity {capacity} is not a multiple of stride {stride} (round_capacity)')
     xf = x.astype(jnp.float32)
     boxf = box.astype(jnp.float32)
     d = xf[idx_j] - xf[idx_i]
     d = d - boxf * jnp.round(d / boxf)
     keep = (jnp.sum(d * d, axis=1) <= rc2) & (idx_i != idx_j)
     pos = jnp.cumsum(keep, dtype=jnp.int32) - 1
-    dest = jnp.where(keep & (pos < capacity), pos, capacity + 1)
+    if stride > 1:
+        nblk = capacity // stride
+        slot = (pos % nblk) * stride + pos // nblk
+    else:
+        slot = pos
+    dest = jnp.where(keep & (pos < capacity), slot, capacity + 1)
     ci = jnp.zeros((capacity,), jnp.int32).at[dest].set(idx_i, mode='drop')
     cj = jnp.zeros((capacity,), jnp.int32).at[dest].set(idx_j, mode='drop')
     return ci, cj, jnp.sum(keep, dtype=jnp.int64)

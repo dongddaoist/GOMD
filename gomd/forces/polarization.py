@@ -136,9 +136,9 @@ def town_product(mu, idx_i, idx_j, rx, ry, rz, tfact, three_zf_l5, nat):
     return t
 
 
-@partial(jax.jit, static_argnames=('nat', 'max_iter', 'min_iter'))
+@partial(jax.jit, static_argnames=('nat', 'max_iter', 'min_iter', 'town_fn'))
 def solve_scf(Efield, alpha_atom, idx_i, idx_j, rx, ry, rz, tfact, three_zf_l5,
-              mu_init, arf, tolpol, nat, max_iter, min_iter=0):
+              mu_init, arf, tolpol, nat, max_iter, min_iter=0, town_fn=None):
     """Self-consistent induced-dipole solve (pure JAX, lax.while_loop).
 
     Args:
@@ -155,11 +155,17 @@ def solve_scf(Efield, alpha_atom, idx_i, idx_j, rx, ry, rz, tfact, three_zf_l5,
             settle. Cold starts (mu=0) don't need it. Default 0 preserves the
             original behavior exactly.
 
+        town_fn: optional mu -> T.mu (nat,3) replacing town_product on the
+            factor arrays (polarization_full's mixed-precision product); the
+            factor arguments are then unused.
+
     Returns:
         mu: (nat,3) converged dipoles, niter (= number of T.mu products,
         including the first one on mu_init).
     """
     def town(mu):
+        if town_fn is not None:
+            return town_fn(mu)
         return town_product(mu, idx_i, idx_j, rx, ry, rz, tfact, three_zf_l5, nat)
 
     def cond(state):
@@ -184,9 +190,9 @@ def solve_scf(Efield, alpha_atom, idx_i, idx_j, rx, ry, rz, tfact, three_zf_l5,
     return mu, niter
 
 
-@partial(jax.jit, static_argnames=('nat', 'max_iter', 'min_iter', 'extra_op'))
+@partial(jax.jit, static_argnames=('nat', 'max_iter', 'min_iter', 'extra_op', 'town_fn'))
 def solve_scf_pcg(Efield, alpha_atom, idx_i, idx_j, rx, ry, rz, tfact, three_zf_l5,
-                  mu_init, arf, tolpol, nat, max_iter, min_iter=0, extra_op=None):
+                  mu_init, arf, tolpol, nat, max_iter, min_iter=0, extra_op=None, town_fn=None):
     """Induced dipoles by preconditioned conjugate gradient.
 
     The SCF condition mu = alpha*(E + T.mu + arf*mu) is the linear system
@@ -211,6 +217,8 @@ def solve_scf_pcg(Efield, alpha_atom, idx_i, idx_j, rx, ry, rz, tfact, three_zf_
     that the dipoles themselves induce, eliminated exactly at every product.
     S must be symmetric (C^T is the exact transpose of C there).
 
+    town_fn: optional p -> T.p replacing town_product (as in solve_scf).
+
     Returns:
         mu (nat,3), niter (number of T.mu products), r (nat,3) the final
         residual E - A.mu (zero on non-polarizable sites). With r, the energy
@@ -224,7 +232,10 @@ def solve_scf_pcg(Efield, alpha_atom, idx_i, idx_j, rx, ry, rz, tfact, three_zf_
     jw = jnp.where(pol, alpha_atom, 0.0)                         # Jacobi step = alpha*r
 
     def amul(p):
-        t = town_product(p, idx_i, idx_j, rx, ry, rz, tfact, three_zf_l5, nat)
+        if town_fn is not None:
+            t = town_fn(p)
+        else:
+            t = town_product(p, idx_i, idx_j, rx, ry, rz, tfact, three_zf_l5, nat)
         if extra_op is not None:
             t = t + extra_op(jnp.where(m, p, 0.0))
         return jnp.where(m, diag[:, None] * p - t, 0.0)

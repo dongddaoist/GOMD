@@ -29,7 +29,7 @@ from .ewald import (
 )
 
 
-def compute_all_forces(x, D, idx_i, idx_j, kx, ky, kz, ewself, recip_ef=None):
+def compute_all_forces(x, D, idx_i, idx_j, kx, ky, kz, ewself, recip_ef=None, box=None):
     """Full classical (non-polarizable) force + energy.
 
     Args:
@@ -41,12 +41,14 @@ def compute_all_forces(x, D, idx_i, idx_j, kx, ky, kz, ewself, recip_ef=None):
         recip_ef: optional (energy before the self term, force) of the
             reciprocal sum, already computed by the shared k-space pass
             (recip_shared); None computes it here (ewald.reciprocal_energy_force).
+        box: the box (traced, task 4); None uses D['box'].
 
     Returns:
         pe (scalar), forces (nat,3), components (dict of scalars).
     """
     nat = D['nat']
-    box = D['box']
+    if box is None:
+        box = D['box']
 
     # --- Splined pair (vdW + real-space electrostatics) ---
     # Mixed precision: if fp32 tables are present, use the fp32 pair kernel

@@ -163,8 +163,10 @@ there), which makes its polarizable forces non-conservative. GOMD includes it by
 | SHAKE tolerance | 1e-12 | the reference value, 1e-6 (unless `--shake-tol`) |
 | k-space charge–dipole force | on | off (`--reference-pol-forces`) |
 | lone-pair damping | on | off |
-| k-space method | auto (PME with electrodes) | explicit-k; `--kspace pme` is refused |
+| k-space method | auto (smooth PME, bulk included, since 2026-11-29) | explicit-k; `--kspace pme` is refused |
 | long-range dipole term | auto | off; `--dipole-lr on` is refused |
+| pair-kernel arithmetic | `--pol-precision mixed` (fp32 per pair, fp64 sums) | `fp64` |
+| slot order of the per-step pair list | `--pair-stride 32` | 1 (list order) |
 
 Because constant potential needs PME and, with dipoles, the PCG solver, `--reference-parity`
 cannot be combined with `--cpm-dv`; it is for bulk and fixed-charge runs. Against the
@@ -256,10 +258,10 @@ Deep in a uniformly polarized cubic-lattice slab the full sum gives the Lorentz 
 | `--dipole-lr` | Effect |
 |---|---|
 | `auto` (default) | **on** for polarizable runs with electrodes in a slab box (`--electrode-*` and `--slab-height`); **off** in bulk, with electrodes in a periodic box, and with `--reference-parity` |
-| `on` | on; in bulk it needs `--kspace pme` |
+| `on` | on; needs PME (the default; not `--kspace explicit`) |
 | `off` | the APPLE&P-styled model alone, bit-identical to the code before the term existed |
 
-Requirements when on (the driver stops otherwise): `--kspace pme`, `--scf-solver pcg`, no reaction
+Requirements when on (the driver stops otherwise): PME (the default `--kspace auto` or `pme`), `--scf-solver pcg`, no reaction
 field (arf = 0), and no polarizable electrode atoms. In a slab with `auto`, asking for
 `--kspace explicit` or `--scf-solver jacobi` therefore stops with an error; add
 `--dipole-lr off` to run them.
@@ -349,7 +351,13 @@ In electrode runs the induced μ_z enters the Poisson profile ([constant potenti
 ## Validation and limits
 
 - Against the reference: charge field 1.4e-15, dipoles 2.8e-15, E_pol 1.2e-11, induced forces
-  8.0e-9 (relative; [GOMD_DOCUMENTATION.md §5](../GOMD_DOCUMENTATION.md)).
+  8.0e-9 (relative; [GOMD_DOCUMENTATION.md §5](../GOMD_DOCUMENTATION.md)). These are the
+  `--pol-precision fp64` path.
+- The default `--pol-precision mixed` against fp64 on `md-input`, tolpol 1e-12, lone-pair damping
+  on (self-test): forces 9.5e-7 and dipoles 3.7e-7 of their largest value, E_pol 8e-6 kcal/mol.
+  Term by term (`gomd/tests/bench_pol_mixed.py`): real-space field 3e-6 max / 3e-7 rms, one T·μ
+  product 7e-7 / 2e-7, the induced-force pair term 4e-7 / 3e-7 (relative)
+  ([MD engine](md-engine.md#precision)).
 - Induced forces against −dE_pol/dx by finite differences: 8.5e-4 relative, limited by the
   tabulated erfc of the reference (4.7e-4 with the long-range term on;
   `gomd/tests/check_polforce_fd.py`).

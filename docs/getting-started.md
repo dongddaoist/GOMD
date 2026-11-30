@@ -290,19 +290,18 @@ These come from the `.console` files in `md-output/`. The first chunk of steps i
 once. That warm-up is not counted in ms/step.
 
 **Then the log.** For the classical NVE run on the laptop, the log begins like this (assembled from
-the recorded laptop logs `md-output/nve_check_classical_recip.out` and
-`md-output/p6_lpdamp_bulk_nve.out`):
+the recorded laptop logs `md-output/nve_check_classical_recip.out` and `md-output/pd_cls_default.out`;
+other lines sit between these):
 
 ```
 # GOMD scan log  devices=[CudaDevice(id=0)]  jax 0.12.0.1
 ensemble: NVE  ndof = 15192
-k-space: alpha 0.23, explicit k-vectors, kmax 7/7/7 (709 vectors); 3D Ewald, tinfoil boundaries
+k-space: alpha 0.23, SPME grid 48x48x48 (spacing 0.98/0.98/0.98 A), order 6 (--kspace explicit: the reference's explicit-k sum, kmax 7/7/7); 3D Ewald, tinfoil boundaries
 SHAKE: 7008 constraints, tol 1e-12 (reference 1e-06), max 100 iterations
 neighbor pairs: 3354520, padded capacity: 4193150
-pairs inside rcut + 0.05 A: 2669118; per-step compacted list capacity 2936029
 polarization: disabled (classical force field)
 neighbor list: rlist 13 A (skin 1), rebuilt every 100 steps and whenever a site drifts > 0.49 A
-Initial classical PE: 3414.4507 kcal/mol
+Initial classical PE: 3314.5213 kcal/mol  (includes E_tail -105.0816)
 Initial KE: 7601.9979 kcal/mol  T = 503.65 K
   step             PE           KE             TE    ms/step
     50  ...
@@ -310,11 +309,20 @@ Initial KE: 7601.9979 kcal/mol  T = 503.65 K
 
 What to check:
 
-- **Initial energies.** Classical: `Initial classical PE: 3414.4507 kcal/mol`. Polarizable with the
-  current defaults (PCG, predicted start, lone-pair damping on) at `--tolpol 1e-8`:
-  `Initial polarizable PE: -3630.5310 kcal/mol  (SCF: 5 T.mu products, E_pol -7044.9818)`
-  (`md-output/p6_lpdamp_bulk_nve.out`). With `--lp-damping off` it is −3630.6096. The last digit
-  can vary by about 5e-4 with the fp32 summation order.
+- **Initial energies** (`md-output/pd_*.out`, 2026-11-29; current defaults: smooth PME, the bulk
+  dispersion tail, PCG with a predicted start, lone-pair damping on):
+
+  | Run | `Initial ... PE`, kcal/mol |
+  |---|---|
+  | classical (default) | 3314.5213 (includes E_tail −105.0816) |
+  | classical, `--kspace explicit` | 3309.3696 |
+  | classical, `--reference-parity` (explicit-k, no tail: the reference's number) | 3414.4507 |
+  | polarizable, `--tolpol 1e-8` (default) | −3735.0505 (SCF: 5 T·μ products, E_pol −7049.5723) |
+  | polarizable, `--tolpol 1e-8 --kspace explicit` | −3735.6122 (E_pol −7044.9818) |
+
+  PME and the explicit-k sum differ by the truncation of the input's kmax 7/7/7
+  ([electrostatics](electrostatics.md#accuracy-and-cost)). The last digit can vary by about 5e-4
+  with the fp32 summation order.
 - **The initial temperature, 503.65 K, is expected.** It comes from the velocities stored in
   `md-input/coords.inp`. In NVT the thermostat takes several ps to bring it to the set point.
 - **Energy conservation.** In the recorded 2,000-step classical NVE run, TE stayed between 11015.86
@@ -337,7 +345,9 @@ The full log format, and every file a run writes, is described in
 | Symptom | Cause and fix |
 |---|---|
 | The first log line shows `CpuDevice` | JAX has no CUDA backend. Install the CUDA build of jax (Colab: `INSTALL_JAX_CUDA` in cell 3). |
-| `mdrun.params asks for NPT, which GOMD does not support` | Run with `--ensemble nvt` or `--ensemble nve`. |
+| `mdrun.params asks for NPT with Pfix ... GOMD's barostat takes one hydrostatic pressure` | The `mdrun.params` barostat line gives different pressures on the rescaled axes. Give `--pressure P` (and `--pcouple`), or run NVT. |
+| `--ensemble npt is not available with ...` | NPT is for bulk runs: not with electrodes (EDL runs stay NVT), an MLIP, `--reference-parity` or `--no-drift-rebuild`; nor with `--dipole-lr on`. |
+| `# ERROR: ... a box length is ... below twice the neighbor-list radius` | Under semi-isotropic or anisotropic coupling a liquid's box shape drifts. Use isotropic coupling, or fix that axis (`--pcouple-fixed`). |
 | `--polarizable set but this system is not polarizable` | The force field has no polarizable sites. Drop `--polarizable`. |
 | `initial neighbor list overflows ... raise --nb-capacity` | Raise `--nb-capacity` (see [MD engine](md-engine.md)). |
 | `# ERROR: ...` in the log, exit code 2 | The run stopped itself: a list overflowed, the SCF hit its iteration cap, or a site moved more than the skin. No restart is written over the last good one. |

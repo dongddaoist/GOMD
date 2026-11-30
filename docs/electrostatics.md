@@ -2,8 +2,8 @@
 
 GOMD computes the Coulomb interactions of the APPLE&P-styled force field with an Ewald sum: a short-range
 real-space part inside the 12 Å cutoff and a long-range reciprocal-space (k-space) part. The
-k-space part has two methods, the explicit-k sum of the reference code (the bulk default) and
-smooth particle-mesh Ewald (PME, the default with electrodes), and a slab mode for electrode
+k-space part has two methods, smooth particle-mesh Ewald (PME, the default) and the explicit-k
+sum of the reference code (`--kspace explicit`), and a slab mode for electrode
 cells that turns the 3D sum into a 2D one. This page explains each piece, when it is used, its
 options, and the accuracy recorded for each setting.
 
@@ -13,13 +13,13 @@ Run from the project root. On the Windows laptop the same arguments go through
 `tools/wsl_run.sh -m gomd.main_scan ...` (see [getting started](getting-started.md)).
 
 ```bash
-# bulk: explicit-k Ewald with the k-limits of mdrun.params (the default)
+# bulk: smooth PME, 1 A grid, order 6 (the default)
 python -m gomd.main_scan --input-dir ./md-input --ref-dir ./pkg \
-    --polarizable --tolpol 1e-8 --steps 200 --out md-output/bulk_ewald.out
+    --polarizable --tolpol 1e-8 --steps 200 --out md-output/bulk_pme.out
 
-# bulk with PME instead
+# bulk with the reference's explicit-k sum (k-limits of mdrun.params) instead
 python -m gomd.main_scan --input-dir ./md-input --ref-dir ./pkg \
-    --polarizable --tolpol 1e-8 --kspace pme --steps 200 --out md-output/bulk_pme.out
+    --polarizable --tolpol 1e-8 --kspace explicit --steps 200 --out md-output/bulk_ewald.out
 
 # electrode slab: 205 A box, 2D Ewald (PME + planar term), chosen automatically
 python -m gomd.main_scan --input-dir ./md-input3 --ref-dir ./pkg --polarizable \
@@ -55,15 +55,19 @@ splitting parameter, `Alpha` in `mdrun.params`, 0.23 Å⁻¹ in both shipped sys
 
 | `--kspace` | Method |
 |---|---|
-| `auto` (default) | PME when electrodes are set (`--electrode-lower/--electrode-upper`), explicit-k otherwise; explicit-k with `--reference-parity` |
-| `explicit` | explicit-k Ewald |
+| `auto` (default) | smooth PME, in bulk and with electrodes; explicit-k with `--reference-parity`, or in a run without electrodes when `--kmax` is given |
+| `explicit` | explicit-k Ewald with the `mdrun.params` k-limits (or `--kmax`) |
 | `pme` | smooth PME |
 
+- PME has been the bulk default since 2026-11-29: on `md-input` 1.0 Å / order 6 is faster
+  (−29 % classical, −11 % polarizable) and about 1,000 times more accurate than the input's
+  7/7/7 ([accuracy and cost](#accuracy-and-cost)). Until then explicit-k was the bulk default.
+- Explicit-k is still fully supported: it is the reference code's k-space and matches it to
+  round-off. In bulk it shifts the energies by its truncation error (on `md-input` E_recip
+  −8.1 kcal/mol, E_pol +11.1).
 - Constant potential (`--cpm-dv`) and the long-range dipole–dipole term (`--dipole-lr on`) need
   PME; the driver stops if they get explicit-k.
-- `--reference-parity` refuses `--kspace pme`.
-- In bulk the two methods cost about the same, so explicit-k stays the default there: it is the
-  reference code's k-space and matches it to round-off.
+- `--reference-parity` picks explicit-k and refuses `--kspace pme`.
 
 ## Explicit-k Ewald
 
@@ -103,7 +107,7 @@ time and O(N p³ + G) memory, for N sites, order p and G grid points.
 - With the long-range dipole–dipole term, a second influence function with its own Ewald
   parameter (`--dipole-beta`) runs the dipoles through the same grid
   ([polarization](polarization.md#long-range-dipoledipole-term)).
-- `--kmax` has no effect on PME.
+- `--kmax` has no effect on PME. In a run without electrodes, giving it makes `--kspace auto` pick explicit-k.
 
 ## Slab (2D) Ewald
 
@@ -148,7 +152,7 @@ Without the planar term the error stays at 6e-2.
 | Flag | Default | Meaning |
 |---|---|---|
 | `--kspace auto\|explicit\|pme` | `auto` | k-space method (table above) |
-| `--kmax kx,ky,kz` | `mdrun.params`, kz scaled with `--slab-height` | explicit-k limits, three positive integers |
+| `--kmax kx,ky,kz` | `mdrun.params`, kz scaled with `--slab-height` | explicit-k limits, three positive integers; without electrodes it makes `auto` pick explicit-k |
 | `--pme-spacing` | 1.0 Å | largest PME grid spacing; sizes rounded up to 2ᵃ3ᵇ5ᶜ |
 | `--pme-order` | 6 | PME B-spline order |
 | `--slab-height` | none (periodic input box) | slab box height in z, Å; turns on the planar term; needs the electrodes |
@@ -187,9 +191,36 @@ energy, force and the charge–dipole gradient on the RTX 5070 Laptop GPU;
   explicit-k, 8/8/35 is the balanced choice (`--kmax 8,8,35`), if memory allows.
 - Whole MD step, `md-input3` polarizable NVE with fixed electrode charges: 44 ms/step with PME
   against 57–67 with explicit 7/7/25 ([GOMD_DOCUMENTATION.md §7](../GOMD_DOCUMENTATION.md)).
-- Bulk `md-input`, polarizable: about even, 22.5–24.4 ms/step with PME against 21.7 with
-  explicit-k (one standalone pass 2.6 against 3.6 ms). The laptop GPU switches between two clock
-  states, so compare timings only within a run or in alternating runs.
+- Bulk `md-input`, polarizable, 2026-11-18: about even, 22.5–24.4 ms/step with PME against 21.7
+  with explicit-k (one standalone pass 2.6 against 3.6 ms). The laptop GPU switches between two
+  clock states, so compare timings only within a run or in alternating runs.
+- **Bulk `md-input` re-timed 2026-11-29**, after the fp32 pair kernels made the rest of the step
+  cheaper (equilibrated 296 K restarts, NVT, two alternated rounds; errors from
+  `gomd/tests/kspace_bulk.py` against PME 0.5 Å / order 8, induced dipoles converged to 1e-12):
+
+  | k-space | E_recip error | E_pol error | force error, rms / max | classical | polarizable |
+  |---|---|---|---|---|---|
+  | explicit 7/7/7, 709 vectors (bulk default) | −8.07 | +11.15 | 0.015 / 0.144 | 5.1, 5.1 | 14.9, 15.0 |
+  | explicit 9/9/9, 1,535 vectors | −0.45 | +0.51 | 0.0013 / 0.011 | | |
+  | **PME 1.0 Å, order 6 (48³)** | −0.0009 | +0.0012 | < 5e-5 / 1e-4 | **3.6, 3.6** | **13.3, 13.2** |
+  | PME 1.5 Å, order 6 (32³) | −0.014 | +0.021 | 1e-4 / 9e-4 | 3.5, 3.6 | 14.2, 12.9 |
+  | PME 1.5 Å, order 8 (32³) | −0.0009 | +0.0014 | < 5e-5 / 1e-4 | 3.7, 3.7 | 17.1, 14.8 |
+  | PME 2.0 Å, order 8 (24³) | −0.025 | +0.027 | 1e-4 / 0.0013 | 3.7, 3.7 | 15.7, 14.2 |
+
+  Energies in kcal/mol, forces in kcal/mol/Å, step times in ms/step. The force error is that of
+  the k-space plus the induced force, so of the whole force: the real-space terms do not depend
+  on the k-space setting.
+  - Explicit 7/7/7 truncates the sum where exp(−k²/4α²) is still 0.01. Its force error is three
+    times the real-space cutoff error above; the field at the sites is off by 2.5 % rms, the
+    dipoles by 0.17 % rms.
+  - PME 1.0 Å / order 6 is about 1,000 times closer to converged and faster: −29 % classical,
+    −11 % polarizable (20,000-step NVE: 13.16 against 14.88 ms/step). The coarser grids at order
+    8 are as accurate but not faster in the whole step.
+  - NVE drift over 10 ps with PME: polarizable at 0.5 fs +0.97 kcal/mol/ps (1.0 Å / order 6) and
+    +0.30 (1.5 Å / order 8), against +1.11 with explicit k; classical at 1 fs −0.109 (1.5 Å /
+    order 8) against −0.133.
+  - On that basis PME 1.0 Å / order 6 became the bulk default the same day (`--kspace explicit`
+    keeps the explicit-k sum; [GOMD_DOCUMENTATION.md §4.46, §4.47](../GOMD_DOCUMENTATION.md)).
 - `gomd/tests/kspace_convergence.py` produces these tables for other settings (one setting per
   process with `--cache`: the WSL VM has 7 GB of RAM).
 
@@ -202,7 +233,12 @@ energy, force and the charge–dipole gradient on the RTX 5070 Laptop GPU;
 - NVE in the slab with PME (polarizable, 200 fs): TE within ±1 kcal/mol.
 - Orthorhombic boxes only. The real-space sum uses the minimum image in all three directions,
   which is why the slab vacuum must be at least rlist.
-- No virial is computed, so no pressure and no NPT ([MD engine](md-engine.md#ensembles)).
+- Bulk runs have a pressure and NPT with either the explicit-k sum or PME
+  ([MD engine](md-engine.md#pressure)). In NPT the PME grid sizes stay fixed while the box
+  changes; the influence function and the grid scaling follow the box. Slab runs have no
+  virial and stay at fixed volume.
+- The explicit-k sum at the input's k-limits (7/7/7 on `md-input`, α = 0.23) is not fully
+  converged: on one `md-input` configuration its virial differs from PME's by 17 kcal/mol, 11 atm.
 
 ## See also
 

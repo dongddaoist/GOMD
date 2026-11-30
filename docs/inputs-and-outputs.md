@@ -42,10 +42,10 @@ options override some of them.
 
 | Line | Heading in the file | Fields | Used by GOMD |
 |---|---|---|---|
-| 1 | Ensemble control | NVE, NVT, NPT, anisotropic flags | NVE / NVT / NPT set the ensemble for `--ensemble auto` (exactly one must be true). **NPT is refused.** The anisotropic flag is not used. |
+| 1 | Ensemble control | NVE, NVT, NPT, anisotropic flags | NVE / NVT / NPT set the ensemble for `--ensemble auto` (exactly one must be true). NPT runs GOMD's isotropic barostat ([MD engine](md-engine.md#npt)). The anisotropic flag is not used. |
 | 2 | Dispersive interaction and integration control | cutoff radius, maximum drift, time step (fs), number of steps | The **cutoff** is the real-space cutoff of every pair term; GOMD's neighbor list extends it by `--skin`. The **time step** is used (`--dt` overrides it). The maximum drift is read by the reference setup only. The number of steps is ignored: use `--steps`. |
 | 3 | Thermostat | temperature (K), chain length (Num_NHC), OmegaQ (1/fs) | Used for NVT. |
-| 4 | Barostat | pressure set point, rescaling and averaging flags, OmegaW | Not used. |
+| 4 | Barostat | pressure set point, rescaling and averaging flags, OmegaW | With NPT on line 1 and `--ensemble auto`: the **pressure set point** (atm) of the rescaled axes is the target pressure (they must agree: one hydrostatic pressure; `--pressure` overrides it). An axis whose **rescaling flag** is F keeps its length (`--pcouple-fixed` overrides it), and the others are coupled isotropically unless `--pcouple` says otherwise ([MD engine](md-engine.md#coupling-of-the-box-lengths)). The averaging flags and OmegaW (the reference's MTK barostat frequency) are not used; GOMD's barostat takes `--tau-p`. |
 | 5 | Static polarization model | marked "no longer used, do not change" | Not used. |
 | 6–8 | Statistics, trajectory output flags, trajectory output frequency | output intervals of the Fortran code | Not used. GOMD has its own outputs. |
 | 9 | System adjustment and debugging | resize box, target box, extra output | Not used. GOMD ignores "Resize Box". |
@@ -303,13 +303,16 @@ it as `<log>.console`.
 | `PE` | always | potential energy, kcal/mol. With `--propagate mlip` it is the MLIP energy. With constant potential it is U − Ψ·q. |
 | `KE` | always | kinetic energy of the real atoms (lone pairs excluded), kcal/mol |
 | `TE` | always | PE + KE, kcal/mol; the conserved quantity in NVE |
-| `T` | NVT | kinetic temperature over the run's degrees of freedom, K |
-| `H_ext` | NVT | extended energy including the thermostat, kcal/mol; the conserved quantity in NVT |
+| `T` | NVT, NPT | kinetic temperature over the run's degrees of freedom, K |
+| `H_ext` | NVT, NPT | extended energy including the thermostat, kcal/mol; the conserved quantity in NVT (not in NPT, where the barostat exchanges energy) |
 | `scf_it` | polarizable, PFF dynamics | mean SCF matrix–vector (T·μ) products per step over the print interval. A change in it explains steps in PE when tolpol is loose. |
 | `Q_lower`, `Q_upper` | `--cpm-dv` | total charge of each electrode, e |
 | `dV`, `W_psi` | `--cpm-ramp` > 0 | the applied potential difference now (V), and the work done by the potential source so far (kcal/mol) |
 | `dV_el`, `W_q` | `--cpm-rate` < 1 | the actual electrode potential difference (V), and the work of the damped charge updates (kcal/mol) |
 | `TE+W_psi`, `H_ext+W_psi`, `TE-W_q`, ... | ramp or damped charges | the conserved quantity of those runs |
+| `P_atm` | `--pressure-every` > 0, or NPT | mean pressure of the samples taken since the last line, atm; `-` if none ([MD engine](md-engine.md#pressure)). In NPT the samples are the barostat's (P_int at every move) |
+| `V_A3`, `rho` | NPT | the volume at the line's step, Å³, and the mass density, g/cm³ ([MD engine](md-engine.md#npt)) |
+| `H_npt` | NPT with `--barostat-check` | H_ext + P0 V − the energy the barostat moves put in, kcal/mol; the conserved quantity in NPT |
 | `ms/step` | always | wall time per MD step over the print interval. Compilation and MLIP comparisons are excluded. |
 
 The electrode columns are explained in [constant potential](constant-potential.md).
@@ -335,6 +338,9 @@ The electrode columns are explained in [constant potential](constant-potential.m
   (0 in a healthy run).
 - `# pairs inside rcut + 0.05 A per step: max ... / capacity ...`.
 - `# SCF: x T.mu products per step on average` (polarizable runs).
+- `# pressure: N samples every M steps, mean P +- e atm ...` (`--pressure-every`): the mean with
+  its standard error from 5 block means, the three diagonal components and each term's share; with
+  `--pressure-check` also `# atomic pressure ...` and the molecular − atomic difference.
 - Electrode runs: the trajectory frame count, the Poisson potential drops against the applied
   voltage, the ramp work, the damped-charge statistics, and the largest displacement of the frozen
   electrode atoms.
@@ -372,6 +378,8 @@ file uses an underscore.
 | `<out>_restart/` | at the end of a valid run; every `--restart-every` steps | restart input directory | [restart directories](#restart-directories) |
 | `<out>.compare.csv` (or `--compare-out`) | `--mlip` set; every `--compare-every` steps | PFF vs MLIP energies and force errors | [MLIP](mlip.md) |
 | `<out>_charges.csv` | `--cpm-dv` and `--charge-every` > 0 (default 10); at step 0 and every N steps | electrode charges, totals and per layer, on the run clock | [constant potential](constant-potential.md) |
+| `<out>_pressure.csv` | `--pressure-every N` > 0; every N steps | pressure samples on the run clock, atm: `P`, `Pxx`, `Pyy`, `Pzz`, the kinetic term, each virial term (`P_pair`, `P_recip`, `P_pol`), `P_tail`, the volume at that step; with `--pressure-check` also `P_atomic`, `P_atomic_kin`, `P_constraint` | [MD engine](md-engine.md#pressure) |
+| `<out>_npt.csv` | NPT; every barostat move (`--pcouple-every`) | `step`, `time_ps` (run clock), `V_A3`, `Lx_A`, `Ly_A`, `Lz_A`, `density_g_cm3`, `P_atm` (the molecular pressure the move is drawn from, over the coupled axes); with semi-isotropic or anisotropic coupling also each group's `P_<group>_atm` (`P_xy_atm`, `P_z_atm`, ...); input of `gomd.tools.npt_stats` and `gomd.tests.check_npt_run` | [MD engine](md-engine.md#npt), [analysis tools](analysis-tools.md) |
 | `<out>_poisson.csv` | `--cpm-dv` and `--poisson-every` > 0 (default 10); at each restart and at the end | time-averaged charge density, field and potential along z | [constant potential](constant-potential.md), [analysis tools](analysis-tools.md) |
 | `<out>_density.csv` | as `_poisson.csv` | number densities along z per species (molecular centres of mass) and per force-field type | [constant potential](constant-potential.md) |
 | `<out>_profiles.npz` | as `_poisson.csv` | the raw profile sums and their metadata, for merging segments | [analysis tools](analysis-tools.md) |
@@ -388,6 +396,7 @@ validated on `md-input3` only.
 |---|---|---|
 | `python -m gomd.mlip_md` | the `--out` log (default `md-output/mlip_md.out`); `<out>_restart.xyz` at the end and every `--restart-every` steps; `<out>.traj.xyz` with `--traj-every` | [MLIP](mlip.md) |
 | `python -m gomd.tools.merge_segments ... --out PREFIX` | `PREFIX_charges.csv`, `PREFIX_profiles.npz`, `PREFIX_poisson.csv`, `PREFIX_density.csv`, `PREFIX_summary.txt`; with `--dcd`, `PREFIX_traj.dcd` and `PREFIX_traj.pdb` | [analysis tools](analysis-tools.md) |
+| `python -m gomd.tools.npt_stats` | console only (reads `<out>_npt.csv`) | [analysis tools](analysis-tools.md#npt_stats) |
 | `python -m gomd.tools.edl_check`, `python -m gomd.tools.felt_field` | console only; redirect to keep, for example `> md-output/<run>_check.txt` | [analysis tools](analysis-tools.md) |
 | `python -m gomd.selftest` | console only; exit code 0 when every check passes | [testing and performance](testing-and-performance.md) |
 | `python -m gomd.profile_step` | the report on the console, and in the `--out` file when given | [testing and performance](testing-and-performance.md) |
@@ -414,7 +423,7 @@ See [getting started](getting-started.md#google-colab-gomd_colabipynb) for the c
 | Code | Meaning |
 |---|---|
 | 0 | the run finished; for `selftest`, every check passed |
-| 1 | a configuration error stopped the driver before the MD steps, with the message on stderr (for example NPT in `mdrun.params`, or incompatible options) |
+| 1 | a configuration error stopped the driver before the MD steps, with the message on stderr (for example NPT in `mdrun.params` with different Pfix values on the rescaled axes, or incompatible options such as `--ensemble npt` with electrodes) |
 | 2 | the run stopped itself on an `# ERROR` line, and no restart was written over the last good one. argparse also exits with 2 on an unknown or missing option. |
 
 ---

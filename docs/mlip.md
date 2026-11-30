@@ -2,8 +2,9 @@
 
 GOMD can evaluate a machine-learned interatomic potential (MLIP) next to the
 APPLE&P-styled polarizable force field (PFF). The MLIP is UMA (the `facebook/UMA`
-models, run through the fairchem library) or a small numpy "mock" potential for
-testing the plumbing. You can run the MLIP alongside the PFF and log how far
+models, run through the fairchem library), MACE (the public MACE foundation
+models, run through mace-torch) or a small numpy "mock" potential for testing the
+plumbing. You can run the MLIP alongside the PFF and log how far
 their energies and forces agree, let the MLIP drive the dynamics, or run MD with
 the MLIP alone on a system without lone-pair sites.
 
@@ -15,7 +16,8 @@ of whole molecules), and runs them with `python -m gomd.mlip_md`.
 Commands below run from the project root. On the Windows laptop the same
 arguments go through `tools/wsl_run.sh` (see [getting started](getting-started.md)).
 UMA has only been run on Google Colab so far (cells 5 and 11 of
-`GOMD_colab.ipynb`); the mock runs anywhere GOMD runs.
+`GOMD_colab.ipynb`). MACE runs on the laptop from its own environment (see
+[Setting up MACE](#setting-up-mace)). The mock runs anywhere GOMD runs.
 
 ![The MLIP systems in md-input2: the lone-pair-free periodic copy of md-input, and the 2,002-atom vacuum cluster used to validate UMA](images/system_mlip.svg)
 
@@ -59,16 +61,16 @@ On Colab, set `MLIP = 'uma'` in cell 4, run cell 5, then cell 11.
 
 | Mode | Command | Who drives the dynamics | System |
 |------|---------|-------------------------|--------|
-| Comparison | `gomd.main_scan ... --mlip uma\|mock` | the PFF; the MLIP is evaluated every `--compare-every` steps | a PFF input directory (lone-pair sites are not sent) |
-| MLIP dynamics in the PFF driver | `gomd.main_scan ... --mlip uma\|mock --propagate mlip` | the MLIP; the PFF is evaluated every `--compare-every` steps | a PFF input directory |
-| MLIP-only MD | `gomd.mlip_md --input FILE.xyz --mlip uma\|mock` | the MLIP alone; no force field, no constraints | a lone-pair-free extended XYZ file |
+| Comparison | `gomd.main_scan ... --mlip uma\|mace\|mock` | the PFF; the MLIP is evaluated every `--compare-every` steps | a PFF input directory (lone-pair sites are not sent) |
+| MLIP dynamics in the PFF driver | `gomd.main_scan ... --mlip uma\|mace\|mock --propagate mlip` | the MLIP; the PFF is evaluated every `--compare-every` steps | a PFF input directory |
+| MLIP-only MD | `gomd.mlip_md --input FILE.xyz --mlip uma\|mace\|mock` | the MLIP alone; no force field, no constraints | a lone-pair-free extended XYZ file |
 
 ## How it works
 
 ### Separate processes
 
 The MLIP runs in its own process, `gomd/mlip/server.py`, which the client
-(`gomd/mlip/client.py`) starts with `python -I`. PyTorch (used by fairchem) and
+(`gomd/mlip/client.py`) starts with `python -I`. PyTorch (used by fairchem and mace-torch) and
 JAX (used by GOMD) never share a Python process, a CUDA context or a GPU memory
 pool. fairchem-core also pins its own PyTorch and numpy versions (torch ~= 2.13
 for the fairchem versions used here), so the server usually runs from a
@@ -86,7 +88,15 @@ separate virtual environment, named with `--mlip-python`.
 - The server sets `MPLBACKEND=Agg` (Colab exports a plotting backend the UMA
   environment does not have) and
   `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, which reduces memory
-  fragmentation on large systems.
+  fragmentation on large systems. A value you export yourself is kept.
+- **Don't let a run overflow the GPU's memory under WSL.** There the Windows
+  driver lets ordinary allocations spill into shared system memory; expandable
+  segments fail with "CUDA driver error: out of memory" instead, which is the
+  safe outcome. MACE-MPA-0 medium on the 7,400-atom box needs 8.2 GiB, more
+  than the 8 GB laptop GPU has. Runs that spilled twice crashed the laptop
+  (bugcheck 0x20001, HYPERVISOR_ERROR, 2026-11-29), each time within a minute of
+  OpenMM-ML starting that run. On the laptop, MLIP runs use the 2,002-atom
+  cluster.
 - `main_scan` sets `XLA_PYTHON_CLIENT_PREALLOCATE=false` when an MLIP is on, so
   JAX does not reserve 75 % of the GPU that the MLIP server also uses.
 - `mlip_md` sets `JAX_PLATFORMS=cpu` (unless already set): there JAX only does
@@ -112,7 +122,11 @@ separate virtual environment, named with `--mlip-python`.
 | Backend | What it is |
 |---------|------------|
 | `uma` | fairchem's `pretrained_mlip.get_predict_unit(model, inference_settings, device)` wrapped in a `FAIRChemCalculator(predictor, task_name)`. One persistent `ase.Atoms` object holds the cell, the periodic flag and `info = {charge, spin}`; each call updates its positions. |
+| `mace` | The raw mace-torch model (`mace_mp`, `mace_off`, `mace_omol` with `return_raw_model=True`, or a `.model` file), cast to the run's dtype and, with `cueq`, converted to cuEquivariance kernels. Each call builds the neighbor list, then calls the model on a prepared input dict with the total charge and spin MACE-OMOL reads, as OpenMM-ML 1.7 does. On CUDA the list is built on the GPU (`gpu_neighborhood`: clusters, and orthorhombic boxes with every length ≥ 2 × the cutoff); otherwise it is mace's CPU list (`get_neighborhood`), which OpenMM-ML always uses. `+cpunl` in `--mlip-settings` forces mace's list; `+ase` goes through mace's ASE calculator. The weights are public downloads (no login). |
 | `mock` | A harmonic elastic network: springs of 10 eV/Å² over every pair closer than 1.9 Å in the first configuration it sees. It is conservative and numpy-only, for testing the GOMD–MLIP path without fairchem. |
+
+Each `eval` reply also carries the backend's own time (`ms`), so a run can tell the
+model's time from the pipe's and the driver's.
 
 Because the mock builds its springs from the first frame it receives, it is a
 different potential after every restart. Use UMA to test continuity across
@@ -138,6 +152,30 @@ restarts.
 
 The validated UMA runs used `uma-s-1p2p1`, `omol` and `high-precision`.
 `default` (TF32) has not been compared with it for speed or energy noise.
+
+MACE (`--mlip mace`):
+- Models, by family: `mp:<name>` for the MACE-MP foundation models (`mp:medium-mpa-0`,
+  the default `mp:medium`, `mp:small-omat-0`, `mp:medium-omat-0`, ...);
+  `off:<size>` for MACE-OFF (`small`, `medium`, `large`; organic elements only, no
+  Li); `omol:extra_large` for MACE-OMOL-0, trained on OMol25, the data of UMA's
+  `omol` head. A path to a `.model` file is used as it is. MACE-OFF and MACE-OMOL
+  are under the Academic Software License (no commercial use).
+- Settings: `default` (float32), `fp64`, `cueq` (float32 with NVIDIA's
+  cuEquivariance kernels) and `cueq-fp64`. `--mlip-task` is ignored.
+- Two suffixes select a different route for checking, with the same weights. Measured on the
+  2,002-atom cluster with `mp:medium-mpa-0`:
+
+  | Route | ms/step |
+  |---|---|
+  | default (direct, GPU neighbor list) | 74.8–77.0 |
+  | `+cpunl` (direct, mace's CPU neighbor list, OpenMM-ML's path) | 87.5–93.2 |
+  | `+ase` (mace's `MACECalculator`, which rebuilds `AtomicData` and a `Batch` every call) | 95.5 |
+- Without cuEquivariance, e3nn's tensor products store large per-edge tensors:
+  MACE-MPA-0 medium on the 2,002-atom cluster does not fit in 8 GB. With `cueq`
+  it takes 2.3 GB.
+- In float32 the absolute MACE energy (−2.5×10⁵ kcal/mol on the cluster) moves
+  in steps of about 0.03 kcal/mol, so a finite-difference force check needs
+  `fp64` or `cueq-fp64`.
 
 ## Setting up UMA
 
@@ -186,6 +224,38 @@ model did not load (2026-11-18).
 Any Python with `fairchem-core` (and ase) can serve UMA. Point GOMD at it with
 `--mlip-python /path/to/env/bin/python`. Without `--mlip-python` the server runs
 in the driver's own Python, which is fine for the mock.
+
+UMA has not run on the laptop: it needs a Hugging Face login with access to
+`facebook/UMA`, and WSL has none. To add one, run `hf auth login` yourself in
+the environment that will serve UMA.
+
+## Setting up MACE
+
+On the laptop (WSL), MACE runs from its own environment, `mlip`, which also holds
+OpenMM-ML for the comparison in [benchmarks/openmm](../benchmarks/openmm/README.md).
+It was made on 2026-11-29 with:
+
+```bash
+micromamba create -n mlip -c conda-forge python=3.12 openmm-torch openmm-ml \
+    "pytorch=*=cuda*" cuda-version=12.9 ase numpy scipy
+~/micromamba/envs/mlip/bin/python -m pip install mace-torch cuequivariance-torch cuequivariance-ops-torch-cu12
+```
+
+- That gave PyTorch 2.12.1 (CUDA 12.9, with sm_120 for the RTX 5070), OpenMM 8.5.2,
+  openmm-torch 1.5.1, openmm-ml 1.7, mace-torch 0.3.17 and cuEquivariance 0.14.0.
+- OpenMM 8.6 is not possible here: its openmm-torch builds need CUDA 13, which
+  driver 577.03 does not support. The `openmm` environment (8.6.1, no PyTorch)
+  stays the one for the classical comparison.
+- mace-torch downloads the weights on first use to `~/.cache/mace`.
+- cuEquivariance prints that it cannot read the GPU through NVML under WSL and uses
+  default tuning values; it runs anyway.
+
+```bash
+python -m gomd.mlip_md --input md-input2/sphere_2000.xyz --mlip mace \
+    --mlip-model mp:medium-mpa-0 --mlip-settings cueq \
+    --mlip-python ~/micromamba/envs/mlip/bin/python --steps 300 \
+    --out md-output/mlip_md_mace.out
+```
 
 ## PFF vs MLIP comparison (`main_scan --mlip`)
 
@@ -248,16 +318,16 @@ separately.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--mlip none\|uma\|mock` | `none` | ML potential to run alongside, or to propagate with |
+| `--mlip none\|uma\|mace\|mock` | `none` | ML potential to run alongside, or to propagate with |
 | `--propagate pff\|mlip` | `pff` | which engine drives the dynamics |
 | `--compare-every N` | `--print-every` when an MLIP is on | evaluate the other engine every N steps |
 | `--compare-out PATH` | `<out>.compare.csv` | comparison table (`<out>` without its extension) |
-| `--mlip-model` | `uma-s-1p2p1` | fairchem model name or checkpoint path |
+| `--mlip-model` | `uma-s-1p2p1` (UMA), `mp:medium` (MACE) | fairchem model name or checkpoint path; for MACE `mp:<name>`, `off:<size>`, `omol:<name>` or a `.model` path |
 | `--mlip-task` | `omol` | UMA task head |
-| `--mlip-settings` | `default` | fairchem preset, or GOMD's `lowmem` / `lowmem-fp64` |
+| `--mlip-settings` | `default` | UMA: fairchem preset, or GOMD's `lowmem` / `lowmem-fp64`; MACE: `default`, `fp64`, `cueq`, `cueq-fp64`, each optionally `+cpunl` or `+ase` |
 | `--mlip-device` | `auto` | `auto`, `cuda` or `cpu` |
 | `--mlip-python` | this Python | interpreter that runs the MLIP server |
-| `--charge` | sum of the PFF charges, rounded | total charge for UMA `omol` |
+| `--charge` | sum of the PFF charges, rounded | total charge for UMA `omol` and MACE-OMOL |
 | `--spin` | 1 | spin multiplicity for UMA `omol` |
 
 The general `main_scan` options are in the [MD engine](md-engine.md) page.
@@ -364,15 +434,16 @@ The log:
 - a closing summary over the last 90 % of the run: the drift of TE (NVE) or
   H_ext (NVT) from a linear fit, the sd about the fit, the mean minus the
   initial value, and the mean and sd of T;
-- `=== done: ...` with the wall time per step, the MLIP time per step and the
-  number of evaluations, then the restart path.
+- `=== done: ...` with the wall time per step, the MLIP time per step (the round
+  trip to the server), how much of it was spent inside the model over the MD
+  steps, and the number of evaluations, then the restart path.
 
 ### Options of `gomd.mlip_md`
 
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `--input` | required | extended XYZ: a lone-pair-free system or a restart |
-| `--mlip uma\|mock` | required | backend |
+| `--mlip uma\|mace\|mock` | required | backend |
 | `--ensemble nve\|nvt` | `nve` | ensemble |
 | `--dt` | 0.5 | time step, fs |
 | `--steps` | 200 | MD steps |
@@ -386,9 +457,9 @@ The log:
 | `--out` | `md-output/mlip_md.out` | log file |
 | `--restart-every` | 0 | also write the restart every N steps (0 = only at the end) |
 | `--traj-every` | 0 | write positions to `<out>.traj.xyz` every N steps (0 = off) |
-| `--mlip-model` | `uma-s-1p2p1` | fairchem model name or checkpoint path |
+| `--mlip-model` | `uma-s-1p2p1` (UMA), `mp:medium` (MACE) | fairchem model name or checkpoint path; for MACE `mp:<name>`, `off:<size>`, `omol:<name>` or a `.model` path |
 | `--mlip-task` | `omol` | UMA task head |
-| `--mlip-settings` | `default` | fairchem preset, or `lowmem` / `lowmem-fp64` |
+| `--mlip-settings` | `default` | UMA: fairchem preset, or `lowmem` / `lowmem-fp64`; MACE: `default`, `fp64`, `cueq`, `cueq-fp64`, each optionally `+cpunl` or `+ase` |
 | `--mlip-device` | `auto` | `auto`, `cuda` or `cpu` |
 | `--mlip-python` | this Python | interpreter that runs the MLIP server |
 | `--charge` | from the file (`charge=`, else 0) | total charge |
@@ -546,6 +617,25 @@ Colab L4 (22 GB), `gomd.mlip_md` on `md-input2/sphere_2000.xyz`, `uma-s-1p2p1`,
 | Restart continuity (4 hand-offs) | KE exact; PE within 1.2e-3 kcal/mol (UMA's noise from one process to the next) |
 
 Full detail: [GOMD_DOCUMENTATION.md §4.22 and §5](../GOMD_DOCUMENTATION.md).
+
+### MACE on the laptop
+
+RTX 5070 Laptop (8 GB), WSL, the `mlip` environment, `gomd.mlip_md` on
+`md-input2/sphere_2000.xyz`, 2026-11-29:
+
+| Check | Result |
+|-------|--------|
+| Forces vs −∇E, MACE-MPA-0 medium, `cueq-fp64`, 4-point stencil, h = 0.01 Å, 9 components | max abs diff 4.2e-4 kcal/mol/Å at the start, 5.4e-4 after 4 steps; the same through the ASE route |
+| GPU neighbor list vs mace's CPU list (`gomd/tests/check_mace_routes.py`) | the same edges and image shifts: 104,694 on the cluster; 164,760 on 2,000 random points in a periodic 28 Å box, also with 50 points a box length outside |
+| Default route vs `+cpunl` and `+ase`, `cueq-fp64`, 3 configurations | vs `+cpunl`: forces within 1.6e-14 of their rms; vs `+ase`: energies within 1e-12 relative, forces within 1.3e-8 |
+| GOMD vs OpenMM-ML with the same saved model (float32) | initial PE −250,860.23 to −250,860.45 kcal/mol in both codes (fp32 rounding); rms force 18.947 kcal/mol/Å in both |
+| NVE, 300 steps at 0.5 fs, float32 | TE sd about the fit 0.16 kcal/mol, drift −1.5e-4 kcal/mol/fs; T rises from 353 to about 410 K as the PFF geometry relaxes |
+| Speed, float32 with cuEquivariance, GPU neighbor list | MPA-0 medium 74.8–77.0 ms/step (2.3 GiB); OMAT-0 small 60.0–62.8 ms/step (1.7 GiB); with mace's CPU list 87.5–93.2 and 75.5–79.2; fp64 577 ms/step (GPU list) |
+| Time outside the model (pipe, driver, numpy integrator) | 0.6–0.7 ms per step |
+| Without cuEquivariance (float32) | MPA-0 medium runs out of memory on the cluster |
+
+The comparison with OpenMM-ML is in
+[Testing and performance](testing-and-performance.md#gomd-against-openmm-on-the-same-gpu).
 
 ### Limits
 

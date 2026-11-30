@@ -47,6 +47,9 @@ def parse_args(argv=None):
     ap.add_argument('--chunk', type=int, default=25, help='checkpoint interval of section 4')
     ap.add_argument('--skip-solvers', action='store_true', help='skip section 5')
     ap.add_argument('--cpu', action='store_true', help='force the CPU backend')
+    ap.add_argument('--kspace', choices=['pme', 'explicit'], default='pme',
+                    help="main_scan's --kspace: smooth PME 1 A / order 6 (default) or the "
+                         'explicit-k sum with the mdrun.params kmax')
     ap.add_argument('--out', default=None, help='also write the report here')
     return ap.parse_args(argv)
 
@@ -129,7 +132,12 @@ def main(argv=None):
          + (" (mdrun.params asks for NPT, which GOMD does not run)" if E['npt'] and not nvt else ""))
     kx, ky, kz = [jnp.asarray(a) for a in build_kvectors(D['box'], *D['klimit'])]
     from gomd.forces.recip_shared import make_recip
-    recip = make_recip(D['box'], D['q'], kx, ky, kz, D['alpha'])     # as main_scan
+    if args.kspace == 'pme':                                         # as main_scan
+        from gomd.forces.pme import make_recip_pme
+        recip = make_recip_pme(D['box'], D['q'], D['alpha'], spacing=1.0, order=6)
+    else:
+        recip = make_recip(D['box'], D['q'], kx, ky, kz, D['alpha'])
+    emit(f"# k-space: {recip.get('desc', 'explicit k-vectors, %d vectors' % recip['nk'])}")
     ewself = self_energy(D['q'], D['alpha'])
     Dj = build_Dj(D)
     Dj['con']['tol'] = 1e-12
@@ -209,7 +217,7 @@ def main(argv=None):
     bench('bends', J(lambda y: bend_energy_force(y, Dj['bends'], Dj['bend'], box, nat)), x)
     bench('torsions', J(lambda y: torsion_energy_force(y, Dj['torts'], Dj['twist'], Dj['nprms'],
                                                        box, nat, Dj['max_torsion_terms'])), x)
-    rt, _ = bench(f'k-space tables, shared ({int(kx.shape[0])} k: cos/sin, S(k), field)',
+    rt, _ = bench(('k-space tables, shared (' + (f"PME {'x'.join(str(k) for k in recip['grid'])}: spread, FFT, field" if recip.get('kind') == 'pme' else f"{int(kx.shape[0])} k: cos/sin, S(k), field") + ')'),
                   J(recip['tables']), x)
     bench('Ewald exclusion correction',
           J(lambda y: exclusion_correction(y, Dj['excl_qq'], Dj['excl_i'], Dj['excl_j'],

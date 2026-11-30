@@ -6,6 +6,8 @@ Three command-line tools read the outputs of [constant-potential](constant-poten
 - `edl_check` follows a run, running or finished, in time blocks against a reference.
 - `felt_field` asks which field the induced dipoles respond to.
 
+A fourth, `npt_stats`, reads bulk [NPT](md-engine.md#npt) runs (below).
+
 All three work on output prefixes: the `--out` path without `.out`, for example
 `md-output/edl_lr_v2_seg001`. The profile sums behind the Poisson and density files can also be
 read directly from Python.
@@ -420,6 +422,61 @@ How the models are drawn:
 - The sphere shading darkens with depth.
 - The bulk and MLIP figures are ball and stick; the EDL figure is space-filling.
 - Site radii are drawing sizes, not force-field radii.
+
+## npt_stats
+
+Statistics of a bulk [NPT](md-engine.md#npt) run from its `<out>_npt.csv` (one row per barostat
+move). It runs on the host only (numpy), so it can run beside a GPU job.
+
+```bash
+# after the first 20 ps; with the log for the slope of H_npt and H_ext
+python -m gomd.tools.npt_stats md-output/npt_npt.csv --discard 20 --log md-output/npt.out
+# restart segments of one run, joined in time order
+python -m gomd.tools.npt_stats md-output/npt_a_npt.csv md-output/npt_b_npt.csv --discard 20
+```
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `CSV ...` | | `_npt.csv` files, joined in the order given |
+| `--discard` | 0 | ps dropped from the start of the run clock (equilibration) |
+| `--blocks` | 10 | number of blocks for the standard errors |
+| `--T` | 296.15 | temperature for the compressibility, K |
+| `--log` | none | the runs' `.out` logs, consecutive segments; fits the slopes of `H_npt` and `H_ext` |
+| `--dt` | 0.5 | time step of the logs, fs |
+
+It prints:
+- ⟨P_int⟩ and ⟨V⟩ with standard errors from the block means, and the density;
+- the integrated autocorrelation time of V, and the number of independent samples it implies;
+- the compressibility from the volume fluctuations, β_T = ⟨δV²⟩ / (kT ⟨V⟩), in 1/atm, with a
+  standard error from the block variances;
+- with `--log`, the slope of `H_npt` (kcal/mol/ps). It must be as small as the `H_ext` slope
+  of an NVT run. `H_ext` itself drifts in NPT.
+- for semi-isotropic or anisotropic runs, each group's pressure (`P_xy`, `P_z`, ...), and,
+  when the shape changed, the mean box lengths and how Lx/Lz and Ly/Lz moved.
+
+Reading the numbers:
+- ⟨P_int⟩ should equal the target pressure within its error. The instantaneous pressure swings
+  by hundreds of atm, so it takes tens of ps to pin ⟨P⟩ to a few atm.
+- β_T needs many independent volume samples: its relative error is about √(2/N_independent).
+- β_T must not depend on `--tau-p` or `--compressibility`; those set only how fast V moves.
+
+Example: the 250 ps classical `md-input` run at τ_p 0.5 ps, 1 atm
+([MD engine](md-engine.md#npt)), with its first 20 ps dropped:
+
+```
+md-output/n2_cls_tp05_npt.csv: 46000 samples every 5 fs over 230.00 ps (t 51.505..281.500 ps; first 20 ps dropped)
+  P_int      +11.22 +- 5.20 atm   (std 128.0; tau_int 179 fs)
+  V         97369.62 +- 102.70 A^3  (std 689.29; tau_int 3.108 ps, 37 independent samples)
+  density 1.25071 +- 0.00132 g/cm^3
+  beta_T = <dV^2>/(kT <V>) = 0.0001209 +- 1.6e-05 1/atm  (T 296.15 K, 10 blocks)
+  H_ext: slope -0.0692 kcal/mol/ps over 225.0 ps (range -244582.850..-244561.348)
+  H_npt: slope -0.0387 kcal/mol/ps over 225.0 ps (range -244579.482..-244569.739)
+```
+
+- With 37 independent volume samples, the block errors are themselves uncertain by about
+  √(2/37) ≈ 25 %.
+- The error of ⟨P_int⟩ is better taken from `gomd/tests/check_npt_run.py`: the 1σ of the noise
+  sum, 6.3 atm here.
 
 ## See also
 

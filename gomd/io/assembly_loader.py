@@ -184,6 +184,12 @@ def load_m2_system(input_dir, ref_pkg_dir):
     nnos = int(p.nnos)
     ensemble = {
         'nve': bool(p.nve), 'nvt': bool(p.nvt), 'npt': bool(p.npt),
+        # barostat line of mdrun.params: Pfix (atm, x y z), "Allow Box Rescaling?"
+        # flags (read only when NPT is set), OmegaW (1/fs, the reference's MTK
+        # barostat frequency), and the 4th flag of line 1 (labelled "Anisotropic")
+        'Pfix': np.asarray(p.pfix, dtype=np.float64).copy(),
+        'box_rescale': np.asarray(p.box_mult, dtype=bool).copy(),
+        'OmegaW': float(p.wfreq), 'flag4': bool(getattr(p, 'lprofile', False)),
         'Tset': float(state.Tset), 'nnos': nnos, 'qfreq': float(p.qfreq),
         'ndof': int(state.ndof), 'natreal': int(a.natreal),
         'multibig': int(getattr(p, 'multibig', 1) or 1),
@@ -217,15 +223,24 @@ def load_m2_system(input_dir, ref_pkg_dir):
         # coefficient per vdW type pair (kcal/mol A^6), as the splines use them
         'vdw_type': np.asarray(ff.non_of_charge, dtype=np.int32)[atomtype],
         'vdw_C6': _c6_matrix(ff),
+        # A and B of the same pair potential (task 4, N1: the tail check integrates it)
+        'vdw_A': _nb_matrix(ff, 0), 'vdw_B': _nb_matrix(ff, 1),
         'c6_charge_pairs': _c6_charge_pairs(ff, atomtype),
     }
 
 
 def _c6_matrix(ff):
     """C (kcal/mol A^6) of E = A exp(-B r) - C / r^6 for every vdW type pair."""
+    return _nb_matrix(ff, 2)
+
+
+def _nb_matrix(ff, row):
+    """Row `row` (0: A, 1: B, 2: C) of the pair potential A exp(-B r) - C / r^6
+    (+ 0.5e-4 (12/B)^12 / r^12; A / r^12 - C / r^6 when B < 1e-6, pkg/splines.funct)
+    for every vdW type pair."""
     n = int(ff.num_nbtypes)
     tn = np.asarray(ff.typen)[:n, :n]
-    return np.asarray(ff.nonbonded, dtype=np.float64)[2][tn]
+    return np.asarray(ff.nonbonded, dtype=np.float64)[row][tn]
 
 
 def _c6_charge_pairs(ff, atomtype):

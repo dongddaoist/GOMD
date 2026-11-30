@@ -6,8 +6,8 @@ system read from extended XYZ (no force field, no connectivity, no constraints).
     python -m gomd.mlip_md --input md-input2/system.xyz --mlip uma --ensemble nvt \
         --mlip-python /path/to/uma_env/bin/python --steps 2000 --fd-check 4
 
-The MLIP runs in its own process (gomd/mlip/server.py: UMA via fairchem, or the
-numpy mock), exactly as for main_scan; only real atoms exist here.
+The MLIP runs in its own process (gomd/mlip/server.py: UMA via fairchem, MACE via
+mace-torch, or the numpy mock), exactly as for main_scan; only real atoms exist here.
 
 Integrator: velocity Verlet in the PFF integrator's units (x A, v m/s, dt fs,
 F kcal/mol/A, m g/mol: v += dt/2 * 41.84 F/m, x += 1e-5 dt v), every bond
@@ -35,7 +35,7 @@ KB = 1.98709e-3         # kcal/(mol K)
 def parse_args(argv=None):
     ap = argparse.ArgumentParser(description='GOMD MLIP-driven MD on an extended-XYZ system')
     ap.add_argument('--input', required=True, help='extended XYZ (md-input2/system.xyz or a restart)')
-    ap.add_argument('--mlip', choices=['uma', 'mock'], required=True)
+    ap.add_argument('--mlip', choices=['uma', 'mace', 'mock'], required=True)
     ap.add_argument('--ensemble', choices=['nve', 'nvt'], default='nve')
     ap.add_argument('--dt', type=float, default=0.5, help='fs')
     ap.add_argument('--steps', type=int, default=200)
@@ -53,9 +53,14 @@ def parse_args(argv=None):
     ap.add_argument('--restart-every', type=int, default=0)
     ap.add_argument('--traj-every', type=int, default=0, help='append positions to <out>.traj.xyz')
     g = ap.add_argument_group('MLIP')
-    g.add_argument('--mlip-model', default='uma-s-1p2p1')
+    g.add_argument('--mlip-model', default=None,
+                   help='uma: fairchem model (default uma-s-1p2p1); mace: mp:<name>, off:<size>, '
+                        'omol:<name> or a .model path (default mp:medium)')
     g.add_argument('--mlip-task', default='omol')
-    g.add_argument('--mlip-settings', default='default')
+    g.add_argument('--mlip-settings', default='default',
+                   help='UMA: fairchem preset or lowmem / lowmem-fp64; MACE: default, fp64, cueq, '
+                        'cueq-fp64, optionally +cpunl (mace\'s CPU neighbor list) or +ase (the ASE '
+                        'calculator), for checking')
     g.add_argument('--mlip-device', default='auto')
     g.add_argument('--mlip-python', default=None)
     g.add_argument('--charge', type=int, default=None, help='default: from the XYZ (charge=)')
@@ -63,7 +68,13 @@ def parse_args(argv=None):
     g.add_argument('--mock-k', type=float, default=10.0)
     g.add_argument('--mock-rbond', type=float, default=1.9)
     g.add_argument('--seed', type=int, default=0)
-    return ap.parse_args(argv)
+    args = ap.parse_args(argv)
+    if args.mlip_model is None:
+        args.mlip_model = DEFAULT_MODEL.get(args.mlip, '')
+    return args
+
+
+DEFAULT_MODEL = {'uma': 'uma-s-1p2p1', 'mace': 'mp:medium'}
 
 
 def main(argv=None):
@@ -205,6 +216,7 @@ def main(argv=None):
     emit(f"{'step':>6} {'PE':>16} {'KE':>12} {'TE':>16}"
          + (f" {'T':>8} {'H_ext':>16}" if nvt else '') + f" {'ms/step':>9} {'mlip_ms':>8}")
     tm = 0.0; tml = 0.0; cnt = 0; tml_tot = 0.0; t_all = time.time()
+    srv0 = prov.server_seconds                           # the model's own time, MD steps only
     cons = []                                            # TE (NVE) or H_ext (NVT) per step
     temps = []
     for step in range(1, args.steps + 1):
@@ -240,6 +252,7 @@ def main(argv=None):
         if args.restart_every and step % args.restart_every == 0 and step < args.steps:
             save_restart(step)
     wall = time.time() - t_all
+    srv_steps = prov.server_seconds - srv0
     c = np.asarray(cons); tt = np.arange(1, len(c) + 1) * args.dt
     use = tt >= 0.1 * tt[-1]                             # skip the first 10% (start-up)
     if use.sum() > 2:
@@ -253,7 +266,8 @@ def main(argv=None):
         fd_check(x, f, 'final')
     path = save_restart(args.steps)
     emit(f"=== done: {args.steps} steps in {wall:.1f} s ({wall / max(args.steps, 1) * 1e3:.1f} ms/step; "
-         f"MLIP {tml_tot / max(args.steps, 1) * 1e3:.1f} ms/step, {prov.ncall} evaluations) ===")
+         f"MLIP {tml_tot / max(args.steps, 1) * 1e3:.1f} ms/step, of which inside the model "
+         f"{srv_steps / max(args.steps, 1) * 1e3:.1f}; {prov.ncall} evaluations) ===")
     emit(f"restart: {path}")
     if traj is not None:
         traj.close()

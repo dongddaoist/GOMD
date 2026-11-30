@@ -290,7 +290,7 @@ def damped_solve(cpm, pol, x, idx_i, idx_j, ctx, rt0, q_prev, mu_ref, mu_init, r
     (kcal/mol/e) at the electrode sites from the final dipoles, -COULOMB C^T mu
     (for the electrode potentials and the work term, see make_md_step)."""
     G = pol['geometry'](x, idx_i, idx_j)
-    E_ff = pol['field'](x, idx_i, idx_j, rt0)
+    E_ff = pol['field'](x, idx_i, idx_j, rt0, G=G)
     ctx = cpm['prep_coupling'](x, ctx)
     q0 = cpm["solve"](ctx["b"], psi_scale)
     n_e = q0.shape[0]
@@ -322,7 +322,7 @@ def coupled_solve(cpm, pol, x, idx_i, idx_j, ctx, rt0, mu_init=None, psi_scale=1
     Returns q_e, mu, niter, r (the reduced residual), E_pol (kcal/mol, the
     dipole part of W: -1/2 COULOMB (E_tot.mu + mu.r)), G (pair geometry)."""
     G = pol['geometry'](x, idx_i, idx_j)
-    E_ff = pol['field'](x, idx_i, idx_j, rt0)
+    E_ff = pol['field'](x, idx_i, idx_j, rt0, G=G)
     ctx = cpm['prep_coupling'](x, ctx)
     q0 = cpm["solve"](ctx["b"], psi_scale)
     n_e = q0.shape[0]

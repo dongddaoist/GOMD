@@ -37,6 +37,7 @@ class MLIPClient:
                'cell': [float(c) for c in np.asarray(cell).reshape(-1)],
                'pbc': bool(pbc), 'charge': int(charge), 'spin': int(spin)}
         self.info = self._call(hdr, pos)[0]['info']
+        self.server_seconds = 0.0                   # the backend's own time, summed
 
     def _call(self, header, pos=None):
         blob = b'' if pos is None else np.ascontiguousarray(pos, dtype='<f8').tobytes()
@@ -54,6 +55,7 @@ class MLIPClient:
 
     def evaluate(self, pos):
         reply, blob = self._call({'cmd': 'eval'}, pos)
+        self.server_seconds += float(reply.get('ms', 0.0)) / 1e3
         return float(reply['energy']), np.frombuffer(blob, dtype='<f8').reshape(self.n, 3)
 
     def close(self):
@@ -95,6 +97,11 @@ class MLIPProvider:
     @property
     def info(self):
         return self.client.info
+
+    @property
+    def server_seconds(self):
+        """Time spent inside the backend (the model alone), summed over calls."""
+        return self.client.server_seconds
 
     def __call__(self, x):
         t0 = time.perf_counter()

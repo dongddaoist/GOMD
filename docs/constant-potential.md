@@ -131,7 +131,7 @@ needs; nothing physical sits in it.
   205 Å box has a 128.2 Å stack and 76.8 Å of vacuum, which puts that error near exp(−14).
 - kmax_z is scaled with the height (16 → 25 for 131.6 → 205 Å).
 - The k-space sum becomes the 2D Ewald sum: the 3D sum in the tall box plus the planar dipole term.
-  `--kspace auto` picks smooth PME when electrodes are set. See [electrostatics](electrostatics.md).
+  `--kspace auto` picks smooth PME (since 2026-11-29 in bulk too). See [electrostatics](electrostatics.md).
 
 Without `--slab-height` the periodic input box is kept (in `md-input3` the two electrodes are then
 back to back across the z boundary) with 3D Ewald and tinfoil boundaries. Fixed electrodes work
@@ -278,7 +278,7 @@ in [MD engine](md-engine.md).
 | `--electrode-geometry flat\|snapshot` | `flat` | flat layers (graphene snapped) or the input positions |
 | `--slab-height L` | none (keep the box) | box height in z, Å; needs the electrodes; turns on the planar term |
 | `--no-planar-term` | off | slab box without the planar term (comparisons only; refuses constant potential) |
-| `--kspace auto\|explicit\|pme` | `auto` | auto = PME with electrodes; constant potential needs PME |
+| `--kspace auto\|explicit\|pme` | `auto` | auto = PME (explicit-k with `--reference-parity`); constant potential needs PME |
 | `--kmax kx,ky,kz` | `mdrun.params`, kz scaled | explicit-k limits ([electrostatics](electrostatics.md)) |
 | `--cpm-dv V` | off | constant potential, Ψ_upper − Ψ_lower in V; `0` for grounded electrodes |
 | `--cpm-psi-lower V` | −dV/2 | Ψ_lower; Ψ_upper = Ψ_lower + dV |

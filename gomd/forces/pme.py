@@ -135,17 +135,37 @@ def make_recip_pme(box, q, alpha, spacing=1.0, order=6, slab=False, grid=None,
     q0 = jnp.asarray(q, dtype=jnp.float64)
     jr = jnp.arange(order, dtype=jnp.int32)
     n3 = order ** 3
+    Bj = jnp.asarray(B)
+    mint = [jnp.asarray(np.fft.fftfreq(k, d=1.0 / k)) for k in K]        # integer m_a
 
-    def _stencil(x):
-        """flat grid indices (nat, n^3), weights theta and their x/y/z gradients."""
-        u = x * (Kf / Lj)
+    # the box-dependent factors (task 4, N3): the built-in box, or a traced one.
+    # The grid sizes K and the moduli B do not depend on the box; u = K x / L, the
+    # gradient factors K / L, the influence function C(m) and V do.
+    F0 = {'KL': Kf / Lj, 'BC': BC, 'twopifact': twopifact, 'elfact': elfact, 'box': Lj}
+
+    def factors(b):
+        b = jnp.asarray(b, jnp.float64)
+        vol = b[0] * b[1] * b[2]
+        mm2 = ((mint[0] / b[0])[:, None, None] ** 2 + (mint[1] / b[1])[None, :, None] ** 2
+               + (mint[2] / b[2])[None, None, :] ** 2)
+        pos = mm2 > 0
+        Cb = jnp.where(pos, jnp.exp(-PI * PI * mm2 / (alpha * alpha))
+                       / (PI * vol * jnp.where(pos, mm2, 1.0)), 0.0)
+        tp = 2.0 * PI / vol
+        return {'KL': Kf / b, 'BC': Bj * Cb, 'twopifact': tp, 'elfact': 2.0 * tp, 'box': b}
+
+    def _stencil(x, F=None):
+        """flat grid indices (nat, n^3), weights theta and their x/y/z gradients
+        (F: box factors; None = the built-in box)."""
+        KL = (F0 if F is None else F)['KL']
+        u = x * KL
         fl = jnp.floor(u)
         w = u - fl
         fl = fl.astype(jnp.int32)
         Ma, dMa = _weights(w, order)                         # (nat, 3, n)
         idx = jnp.mod(fl[:, :, None] - jr[None, None, :], jnp.asarray(K, dtype=jnp.int32)[None, :, None])
         Mx, My, Mz = Ma[:, 0], Ma[:, 1], Ma[:, 2]
-        dx_, dy_, dz_ = dMa[:, 0] * (K[0] / box_np[0]), dMa[:, 1] * (K[1] / box_np[1]), dMa[:, 2] * (K[2] / box_np[2])
+        dx_, dy_, dz_ = dMa[:, 0] * KL[0], dMa[:, 1] * KL[1], dMa[:, 2] * KL[2]
         flat = ((idx[:, 0, :, None, None] * K[1] + idx[:, 1, None, :, None]) * K[2]
                 + idx[:, 2, None, None, :]).reshape(-1, n3)
         th = (Mx[:, :, None, None] * My[:, None, :, None] * Mz[:, None, None, :]).reshape(-1, n3)
@@ -159,9 +179,10 @@ def make_recip_pme(box, q, alpha, spacing=1.0, order=6, slab=False, grid=None,
         flat, th = st[0], st[1]
         return jnp.zeros((Ntot,), th.dtype).at[flat.reshape(-1)].add((qq[:, None] * th).reshape(-1))
 
-    def potential_grid(Q):
+    def potential_grid(Q, F=None):
         """phi_g = N_grid IFFT(B C FFT(Q)) (flat): reciprocal potential on the grid."""
-        return (jnp.real(jnp.fft.ifftn(BC * jnp.fft.fftn(Q.reshape(K)))) * Ntot).reshape(-1)
+        BCb = (F0 if F is None else F)['BC']
+        return (jnp.real(jnp.fft.ifftn(BCb * jnp.fft.fftn(Q.reshape(K)))) * Ntot).reshape(-1)
 
     def spread_dipoles(st, mu):
         """Dipole grid Q (flat): sum_i mu_i . grad theta_i, stencils st = _stencil(x)."""
@@ -179,31 +200,38 @@ def make_recip_pme(box, q, alpha, spacing=1.0, order=6, slab=False, grid=None,
         pa = phig[flat]
         return -jnp.stack([jnp.sum(gx * pa, 1), jnp.sum(gy * pa, 1), jnp.sum(gz * pa, 1)], axis=1)
 
-    def _solve(x, qq):
-        flat, th, gx, gy, gz = _stencil(x)
+    def _solve(x, qq, F=None):
+        F = F0 if F is None else F
+        flat, th, gx, gy, gz = _stencil(x, F)
         Q = jnp.zeros((Ntot,), x.dtype).at[flat.reshape(-1)].add((qq[:, None] * th).reshape(-1))
-        phig = potential_grid(Q)
+        phig = potential_grid(Q, F)
         erec = 0.5 * jnp.sum(Q * phig)
         pa = phig[flat]                                       # (nat, n^3)
         phi = jnp.sum(th * pa, axis=1)
         field = -jnp.stack([jnp.sum(gx * pa, 1), jnp.sum(gy * pa, 1), jnp.sum(gz * pa, 1)], axis=1)
         if slab:
             Mz = qq @ x[:, 2]
-            field = field.at[:, 2].add(-elfact * Mz)
-            phi = phi + elfact * Mz * x[:, 2]
+            field = field.at[:, 2].add(-F['elfact'] * Mz)
+            phi = phi + F['elfact'] * Mz * x[:, 2]
         else:
             Mz = jnp.zeros((), x.dtype)
         return erec, phi, field, Mz
 
-    def tables(x, q=None):
+    def tables(x, q=None, box=None):
+        """box (task 4, N3): a traced box; the box-dependent factors are then
+        computed from it and travel in rt, so energy, force and qmu_grad follow."""
         qq = q0 if q is None else q
-        erec, phi, field, Mz = _solve(x, qq)
-        return {'erec': erec, 'phi': phi, 'field': field, 'Mz': Mz, 'x': x, 'q': qq}
+        F = None if box is None else factors(box)
+        erec, phi, field, Mz = _solve(x, qq, F)
+        rt = {'erec': erec, 'phi': phi, 'field': field, 'Mz': Mz, 'x': x, 'q': qq}
+        if F is not None:
+            rt['fac'] = F
+        return rt
 
     def energy(rt):
         e = rt['erec']
         if slab:
-            e = e + twopifact * rt['Mz'] ** 2
+            e = e + rt.get('fac', F0)['twopifact'] * rt['Mz'] ** 2
         return e * COULOMB_CONST
 
     def force(rt):
@@ -212,10 +240,15 @@ def make_recip_pme(box, q, alpha, spacing=1.0, order=6, slab=False, grid=None,
     def qmu_grad(rt, mu):
         mu = jax.lax.stop_gradient(mu)
         qq = jax.lax.stop_gradient(rt['q'])
-        return jax.grad(lambda y: jnp.sum(mu * _solve(y, qq)[2]))(rt['x'])
+        F = rt.get('fac')
+        if F is not None:
+            F = jax.lax.stop_gradient(F)
+        return jax.grad(lambda y: jnp.sum(mu * _solve(y, qq, F)[2]))(rt['x'])
 
     out = {'tables': tables, 'energy': energy, 'force': force, 'qmu_grad': qmu_grad,
-            # pieces for a pass restricted to some sources and targets (cpm.cfield):
+            'factors': factors,
+            # pieces for a pass restricted to some sources and targets (cpm.cfield);
+            # they use the built-in box unless given factors(box):
             'stencil': _stencil, 'spread': spread, 'potential_grid': potential_grid,
             'field_from_grid': field_from_grid, 'elfact': elfact,
             'nk': Ntot, 'slab': bool(slab), 'kind': 'pme', 'grid': K, 'order': int(order),

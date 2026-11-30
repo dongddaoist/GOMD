@@ -6,17 +6,20 @@ interatomic potential (MLIP: UMA through fairchem, in its own process).
   --propagate pff   (default) the PFF drives the dynamics; the whole trajectory
                     runs on device in lax.scan chunks.
   --propagate mlip  the MLIP drives the dynamics (one host round trip per step).
-  --mlip uma|mock   also evaluate the other engine every --compare-every steps
+  --mlip uma|mace|mock  also evaluate the other engine every --compare-every steps
                     at the same configuration and log the agreement to
                     <out>.compare.csv (energy-difference drift, force RMSE /
                     MAE / max / relative error / cosine, per-element RMSE).
 
-Ensembles: NVE, or NVT with a Nose-Hoover chain (as the reference). --ensemble
-auto takes it from mdrun.params. NPT is refused: the reference barostat is fed
-an invalid virial and GOMD has no virial yet.
+Ensembles: NVE, NVT with a Nose-Hoover chain (as the reference), and NPT (bulk
+runs, task 4): the same chain + isotropic stochastic cell rescaling (C-rescale,
+gomd/barostat.py) driven by the molecular pressure (gomd/virial.py). --ensemble
+auto takes it from mdrun.params (NPT: Pfix). Electrode (EDL) runs stay NVT.
 
 Log columns: NVE  step PE KE TE [scf_it] ms/step
              NVT  step PE KE TE T H_ext [scf_it] ms/step   (H_ext = conserved energy)
+             NPT  NVT + V_A3 rho P_atm [H_npt]   (rho in g/cm^3; P_atm = mean P_int of the
+                  barostat's samples since the last line; H_npt with --barostat-check)
 scf_it (polarizable PFF runs) = mean SCF matrix-vector products per step over
 the print interval. ms/step is the MD time; MLIP comparison time is reported
 separately. Neighbor list: rebuilt every --rebuild-every steps and whenever a
@@ -43,6 +46,11 @@ def parse_args(argv=None):
     ap.add_argument('--rebuild-every', type=int, default=100,
                     help='scheduled neighbor rebuild interval in steps (0 = only on drift)')
     ap.add_argument('--cpu', action='store_true', help='force the CPU backend (debugging)')
+    ap.add_argument('--xla-command-buffers', choices=['auto', 'on', 'off'], default='auto',
+                    help='XLA command buffers (CUDA graphs) with control flow and min graph size 1: '
+                         'auto (default) = on for jaxlib >= 0.12, the tested versions; off = XLA '
+                         'defaults. A command-buffer flag in XLA_FLAGS overrides both '
+                         '(md-input: -15%% classical, -6%% polarizable; gomd/xla_flags.py)')
     ap.add_argument('--polarizable', action='store_true',
                     help='full polarizable force field: induced-dipole SCF each step')
     g = ap.add_argument_group('neighbor list')
@@ -56,6 +64,14 @@ def parse_args(argv=None):
     g.add_argument('--cut-capacity', type=float, default=1.10,
                    help='capacity of the per-step list of pairs inside rcut + 0.05 A, as a '
                         'multiple of the first count (0 = run the pair kernels on the whole list)')
+    g.add_argument('--pair-stride', type=int, default=None,
+                   help='slot order of that per-step list: 32 (default) deals the i-sorted list '
+                        'over 32 blocks, so a GPU warp scatters into 32 different atoms instead of '
+                        'one; 1 keeps list order (default with --reference-parity)')
+    g.add_argument('--pol-precision', choices=['mixed', 'fp64'], default=None,
+                   help='induced-dipole pair kernels: mixed (default) = fp32 per-pair work with '
+                        'fp64 sums, dipoles, SCF vectors and energy; fp64 = the reference '
+                        'arithmetic (default with --reference-parity)')
     g = ap.add_argument_group('accuracy')
     g.add_argument('--tolpol', type=float, default=None,
                    help='SCF tolerance on max|dmu|^2 (default: the mdrun.params value)')
@@ -95,7 +111,8 @@ def parse_args(argv=None):
                         'dipole Ewald (k-space, self, planar). APPLE&P alone has the dipole-dipole '
                         'interaction in real space only, which in a slab misses the depolarization '
                         'field (doc 4.32). auto: on for polarizable electrode (slab) runs, off in '
-                        'bulk (the reference model); on in bulk needs --kspace pme. '
+                        'bulk (the reference model); on needs PME (the default, not --kspace '
+                        'explicit). '
                         '--reference-parity sets off')
     g.add_argument('--dipole-beta', type=float, default=0.30,
                    help='Ewald parameter of the dipole k-space pass, 1/A. Default 0.30 balances the '
@@ -112,21 +129,76 @@ def parse_args(argv=None):
                    help='also rewrite the restart every N steps (0 = only at the end)')
     g = ap.add_argument_group('ensemble')
     g.add_argument('--dt', type=float, default=None, help='time step, fs (default: mdrun.params)')
-    g.add_argument('--ensemble', choices=['auto', 'nve', 'nvt'], default='auto',
-                   help='auto = from mdrun.params (default)')
+    g.add_argument('--ensemble', choices=['auto', 'nve', 'nvt', 'npt'], default='auto',
+                   help='auto = from mdrun.params (default). npt: the Nose-Hoover chain + the '
+                        'C-rescale barostat (bulk PFF runs with the explicit-k Ewald sum)')
+    g.add_argument('--dynamic-box', action='store_true',
+                   help='keep the box in the step state (task 4, N0; NPT uses it). Bulk runs only. '
+                        'The trajectory must match a run without it to round-off')
+    g = ap.add_argument_group('barostat (--ensemble npt)')
+    g.add_argument('--pressure', type=float, default=None,
+                   help='target pressure P0, atm (default: Pfix of mdrun.params when it asks for '
+                        'NPT, else 1 atm)')
+    g.add_argument('--tau-p', type=float, default=1.0,
+                   help='C-rescale relaxation time tau_p, ps (default 1). With the compressibility '
+                        'it sets how fast the volume relaxes, not the ensemble')
+    g.add_argument('--compressibility', type=float, default=4.5e-5,
+                   help='isothermal compressibility beta_T given to the barostat, 1/atm (default '
+                        '4.5e-5, about water). Only the coupling strength: the volume relaxes in '
+                        'about tau_p beta_true / beta_T')
+    g.add_argument('--pcouple', choices=['isotropic', 'semiisotropic', 'anisotropic'], default=None,
+                   help='how the box lengths are coupled (orthorhombic box, one hydrostatic P0): '
+                        'isotropic (default) scales the free axes together; semiisotropic scales x '
+                        'and y together and z on its own; anisotropic scales every free axis on its '
+                        'own. A liquid has no restoring force on the box shape, so its shape drifts '
+                        'under semi-isotropic or anisotropic coupling')
+    g.add_argument('--pcouple-fixed', default=None,
+                   help='axes that keep their length, e.g. z or xy (default: none; from mdrun.params '
+                        'the axes whose "Allow Box Rescaling?" flag is F)')
+    g.add_argument('--pcouple-every', type=int, default=10,
+                   help='steps between barostat moves, N_P (default 10). Each move costs one '
+                        'evaluation of the molecular virial trace')
+    g.add_argument('--barostat-seed', type=int, default=1,
+                   help='seed of the barostat noise; the number for the move drawn at step n is '
+                        'fold_in(seed, absolute step), so restart segments continue one sequence')
+    g.add_argument('--barostat-check', action='store_true',
+                   help='also evaluate the virial after every move (a second evaluation per move) '
+                        'and log H_npt = H_ext + P0 V - (energy the moves put in), which must stay '
+                        'as flat as H_ext in NVT')
+    g = ap.add_argument_group('pressure (bulk runs)')
+    g.add_argument('--pressure-every', type=int, default=0,
+                   help='evaluate the pressure every N steps (0: off): the molecular virial (centres '
+                        'of mass scale, molecules stay rigid, so no constraint virial) as the fp64 '
+                        'strain derivative of the energy at fixed induced dipoles, plus the '
+                        'centre-of-mass kinetic term and the dispersion tail. The log shows the mean '
+                        'of the samples since the last line; every sample goes to <out>_pressure.csv '
+                        '(atm, per axis and per term). Bulk PFF runs with the explicit-k Ewald sum')
+    g.add_argument('--pressure-check', action='store_true',
+                   help='also write the atomic pressure (atomic virial, SHAKE constraint virial and '
+                        'atomic kinetic term) to <out>_pressure.csv; it must agree with the molecular '
+                        'one on average. Costs a second virial evaluation per sample')
+    g.add_argument('--dispersion-tail', choices=['auto', 'on', 'off'], default='auto',
+                   help='bulk dispersion tail correction for the -C/r^6 vdW cut at rc: E_tail = '
+                        '-(2 pi / 3 V rc^3) sum C added to PE (a constant at fixed volume), P_tail = '
+                        '2 E_tail / V to the pressure. auto (default): on for bulk runs, off with '
+                        'electrodes (slab runs have --slab-dispersion) and with --reference-parity')
     g = ap.add_argument_group('MLIP')
-    g.add_argument('--mlip', choices=['none', 'uma', 'mock'], default='none',
+    g.add_argument('--mlip', choices=['none', 'uma', 'mace', 'mock'], default='none',
                    help='ML potential to run alongside (or to propagate with)')
     g.add_argument('--propagate', choices=['pff', 'mlip'], default='pff',
                    help='which engine drives the dynamics')
     g.add_argument('--compare-every', type=int, default=0,
                    help='evaluate the other engine every N steps (default: --print-every)')
     g.add_argument('--compare-out', default=None, help='default: <out>.compare.csv')
-    g.add_argument('--mlip-model', default='uma-s-1p2p1',
-                   help='fairchem model name or checkpoint path (uma-s-1p2p1, uma-s-1p1, uma-m-1p1, ...)')
+    g.add_argument('--mlip-model', default=None,
+                   help='uma: fairchem model name or checkpoint path (default uma-s-1p2p1; uma-s-1p1, '
+                        'uma-m-1p1, ...); mace: mp:<name>, off:<size>, omol:<name> or a .model path '
+                        '(default mp:medium)')
     g.add_argument('--mlip-task', default='omol', help='UMA task head: omol, omat, omc, odac, oc20')
     g.add_argument('--mlip-settings', default='default',
-                   help='fairchem inference settings: default, high-precision, ...')
+                   help='UMA: fairchem inference settings (default, high-precision, ..., lowmem, '
+                        'lowmem-fp64); MACE: default, fp64, cueq, cueq-fp64, optionally +cpunl '
+                        'or +ase')
     g.add_argument('--mlip-device', default='auto', help='auto, cuda or cpu')
     g.add_argument('--mlip-python', default=None,
                    help='Python that runs the MLIP server (e.g. a venv with fairchem); '
@@ -147,9 +219,11 @@ def parse_args(argv=None):
                         'electrodes (default: keep the periodic input box). The k-space sum is '
                         'then the 2D Ewald sum: 3D sum in this box + the planar dipole term')
     g.add_argument('--kmax', default=None,
-                   help='Ewald k-limits kx,ky,kz (default: mdrun.params, kz scaled with '
-                        '--slab-height). On md-input3 in the 205 A slab, 8,8,35 cuts the k-space '
-                        'force error from 0.035 to 0.002 kcal/mol/A (tests/kspace_convergence.py)')
+                   help='Ewald k-limits kx,ky,kz of the explicit-k sum (default: mdrun.params, kz '
+                        'scaled with --slab-height). Without electrodes, giving it makes '
+                        '--kspace auto pick the explicit-k sum. On md-input3 in the 205 A slab, '
+                        '8,8,35 cuts the k-space force error from 0.035 to 0.002 kcal/mol/A '
+                        '(tests/kspace_convergence.py)')
     g.add_argument('--cpm-dv', type=float, default=None,
                    help='constant potential: Psi_upper - Psi_lower, V (needs the electrodes and '
                         '--slab-height; with --polarizable the charges and the induced dipoles '
@@ -190,8 +264,11 @@ def parse_args(argv=None):
                    help='Gaussian width parameter of the electrode charges, 1/A (width 1/eta)')
     g = ap.add_argument_group('k-space')
     g.add_argument('--kspace', choices=['auto', 'explicit', 'pme'], default='auto',
-                   help='auto: smooth PME when electrodes are set, the explicit-k sum (mdrun.params '
-                        'kmax, as the reference code) otherwise; --reference-parity forces explicit')
+                   help='auto: smooth PME (--pme-spacing, --pme-order), in bulk too since '
+                        '2026-11-29 (on md-input faster and ~1000x more accurate than kmax 7/7/7, '
+                        'doc 4.46); the explicit-k sum with --reference-parity, or without '
+                        'electrodes when --kmax is given. explicit: the explicit-k sum with the '
+                        'mdrun.params kmax, as the reference code. --reference-parity refuses pme')
     g.add_argument('--pme-spacing', type=float, default=1.0,
                    help='PME grid spacing, A (grid sizes rounded up to 2^a 3^b 5^c)')
     g.add_argument('--pme-order', type=int, default=6, help='PME B-spline order')
@@ -231,8 +308,12 @@ def build_Dj(D):
 def main(argv=None):
     args = parse_args(argv)
     if args.propagate == 'mlip' and args.mlip == 'none':
-        raise SystemExit('--propagate mlip needs --mlip uma (or mock)')
+        raise SystemExit('--propagate mlip needs --mlip uma, mace (or mock)')
+    if args.mlip_model is None:
+        args.mlip_model = {'uma': 'uma-s-1p2p1', 'mace': 'mp:medium'}.get(args.mlip, '')
     use_mlip = args.mlip != 'none'
+    if args.dynamic_box and use_mlip:
+        raise SystemExit('--dynamic-box is for PFF runs: the MLIP server keeps a fixed cell')
     if use_mlip and args.compare_every <= 0:
         args.compare_every = args.print_every
     if not use_mlip:
@@ -249,6 +330,14 @@ def main(argv=None):
         args.scf_solver = 'jacobi' if args.reference_parity else 'pcg'
     if args.scf_guess is None:
         args.scf_guess = 'predict' if args.scf_solver == 'pcg' else 'cold'
+    # speed-ups 3 and 4 (2026-11-29): fp32 induced-dipole pair kernels with fp64 sums, and
+    # the strided per-step pair order; --reference-parity keeps the reference arithmetic
+    if args.pol_precision is None:
+        args.pol_precision = 'fp64' if args.reference_parity else 'mixed'
+    if args.pair_stride is None:
+        args.pair_stride = 1 if args.reference_parity else 32
+    if args.pair_stride < 1:
+        raise SystemExit('--pair-stride must be >= 1')
 
     # Environment must be set before JAX initializes.
     if args.cpu:
@@ -256,6 +345,8 @@ def main(argv=None):
     if use_mlip:
         # the MLIP server process shares the GPU: do not let JAX grab 75% of it
         os.environ.setdefault('XLA_PYTHON_CLIENT_PREALLOCATE', 'false')
+    from gomd import xla_flags
+    xla_note = xla_flags.apply(args.xla_command_buffers)
     from jax import config as jc
     jc.update('jax_enable_x64', True)
     import jax, jax.numpy as jnp
@@ -274,6 +365,8 @@ def main(argv=None):
     def _emit(line):
         print(line, flush=True); _logf.write(line + '\n'); _logf.flush()
     _emit(f'# GOMD scan log  devices={jax.devices()}  jax {jax.__version__}')
+    if jax.default_backend() == 'gpu':
+        _emit(xla_note)
 
     from gomd.io.assembly_loader import load_m2_system
     from gomd.forces.neighbor import build_neighbor_pairs
@@ -320,24 +413,65 @@ def main(argv=None):
     # ---------------- ensemble ----------------
     E = D['ensemble']
     ens = args.ensemble
+    P0_atm = args.pressure
+    pc_fixed = args.pcouple_fixed
     if ens == 'auto':
         if E['npt']:
-            raise SystemExit(
-                "mdrun.params asks for NPT, which GOMD does not support: the reference "
-                "barostat is fed an invalid virial (pair virial = pair energy; bonded, "
-                "SHAKE and lone-pair virials missing) and GOMD has no virial yet. "
-                "Run with --ensemble nvt or --ensemble nve.")
-        ens = 'nvt' if E['nvt'] else 'nve'
+            pf = np.asarray(E['Pfix'], float)
+            free = np.asarray(E['box_rescale'], bool)
+            if not free.any():
+                raise SystemExit("mdrun.params asks for NPT but allows no axis to rescale; run NVT")
+            if np.ptp(pf[free]) > 0 and P0_atm is None:
+                raise SystemExit(
+                    f"mdrun.params asks for NPT with Pfix {pf.tolist()} atm on the rescaled axes "
+                    f"{''.join(a for a, f in zip('xyz', free) if f)}: GOMD's barostat takes one "
+                    f"hydrostatic pressure. Give --pressure P (and --pcouple), or run NVT")
+            ens = 'npt'
+            if P0_atm is None:
+                P0_atm = float(pf[free][0])
+            if pc_fixed is None:
+                pc_fixed = ''.join(a for a, f in zip('xyz', free) if not f)
+            _emit(f"ensemble: NPT from mdrun.params (Pfix {P0_atm:g} atm"
+                  + (f", fixed axes {pc_fixed}" if pc_fixed else "")
+                  + f"; its OmegaW {E['OmegaW']:g} 1/fs is the reference's MTK barostat frequency and "
+                  f"is not used: --tau-p {args.tau_p:g} ps)"
+                  + ("; # note: the 4th flag of line 1 (labelled Anisotropic) is not read; "
+                     "--pcouple sets the coupling" if E['flag4'] else ""))
+        else:
+            ens = 'nvt' if E['nvt'] else 'nve'
+    if ens == 'npt' and P0_atm is None:
+        P0_atm = 1.0
+    pc_mode = args.pcouple or 'isotropic'
+    pc_fixed = pc_fixed or ''
+    if args.pressure is not None and ens != 'npt':
+        raise SystemExit('--pressure is the NPT target pressure: it needs --ensemble npt')
+    if (args.pcouple is not None or args.pcouple_fixed is not None) and ens != 'npt':
+        raise SystemExit('--pcouple and --pcouple-fixed need --ensemble npt')
     if E['multibig'] > 1:
         _emit(f"# WARNING: mdrun.params sets Large Steps = {E['multibig']} (RESPA); GOMD "
               f"does not port RESPA and evaluates every force at dt = {D['dt']} fs")
     nhc_params = None
-    if ens == 'nvt':
+    if ens in ('nvt', 'npt'):
         nhc_params = nhc_mod.make_nhc_params(E['Tset'], E['ndof'], E['nnos'], E['qfreq'], D['dt'])
-        _emit(f"ensemble: NVT, Nose-Hoover chain (MTK, 5x5 Yoshida-Suzuki)  T = {E['Tset']} K  "
-              f"chain = {E['nnos']}  OmegaQ = {E['qfreq']} 1/fs  ndof = {E['ndof']}")
+        _emit(f"ensemble: {ens.upper()}, Nose-Hoover chain (MTK, 5x5 Yoshida-Suzuki)  T = {E['Tset']} K  "
+              f"chain = {E['nnos']}  OmegaQ = {E['qfreq']} 1/fs  ndof = {E['ndof']}"
+              + ("  + C-rescale barostat (below)" if ens == 'npt' else ""))
     else:
         _emit(f"ensemble: NVE  ndof = {E['ndof']}")
+    if ens == 'npt':
+        # EDL runs stay NVT (the user, 2026-11-27); the other refusals are where the
+        # box cannot change or the virial is not available
+        bad = [m for m, c in (
+            ('electrodes (EDL runs stay NVT at fixed volume)', frozen is not None),
+            ('an MLIP (the MLIP server keeps a fixed cell)', use_mlip),
+            ('--reference-parity (the reference has no valid barostat)', args.reference_parity),
+            ('--no-drift-rebuild (the drift trigger carries the compression bound)',
+             args.no_drift_rebuild)) if c]
+        if bad:
+            raise SystemExit('--ensemble npt is not available with ' + '; '.join(bad))
+        if args.pcouple_every < 1:
+            raise SystemExit('--pcouple-every must be >= 1')
+        args.dynamic_box = True
 
     kx, ky, kz = build_kvectors(D['box'], *D['klimit'])
     # one k-space pass per step for the classical reciprocal term, the SCF field
@@ -346,7 +480,12 @@ def main(argv=None):
     slab = args.slab_height is not None and not args.no_planar_term
     kspace = args.kspace
     if kspace == 'auto':
-        kspace = 'pme' if (frozen is not None and not args.reference_parity) else 'explicit'
+        # smooth PME everywhere since 2026-11-29 (doc 4.46): in bulk md-input, 1 A / order 6 is
+        # 29 % (classical) and 11 % (polarizable) faster than the input's kmax 7/7/7 and about
+        # 1000x closer to the converged sum. Explicit-k: the reference's sum (--reference-parity),
+        # or asked for with --kmax in a run without electrodes.
+        explicit = args.reference_parity or (args.kmax is not None and frozen is None)
+        kspace = 'explicit' if explicit else 'pme'
     if args.reference_parity and kspace == 'pme':
         raise SystemExit('--reference-parity uses the reference explicit-k sum; drop --kspace pme')
     # P7: long-range induced dipole-dipole term (APPLE&P + full dipole Ewald)
@@ -376,6 +515,9 @@ def main(argv=None):
                                order=args.pme_order, slab=slab,
                                dipole_beta=(args.dipole_beta if dipole_lr else None))
         kdesc = f"alpha {D['alpha']:g}, {recip['desc']}"
+        if args.kspace == 'auto' and frozen is None:
+            kdesc += (f" (--kspace explicit: the reference's explicit-k sum, kmax "
+                      f"{'/'.join(str(k) for k in D['klimit'])})")
     else:
         recip = make_recip(D['box'], D['q'], kx, ky, kz, D['alpha'], slab=slab)
         kdesc = (f"alpha {D['alpha']:g}, explicit k-vectors, kmax "
@@ -400,6 +542,26 @@ def main(argv=None):
     if Dj['con']['constrain'] and Dj['con']['nbcon'] > 0:
         _emit(f"SHAKE: {Dj['con']['nbcon']} constraints, tol {Dj['con']['tol']:g} "
               f"(reference {ref_shake_tol:g}), max {args.shake_max_iter} iterations")
+    # A step above 0.5 fs is validated only with every real bond rigid: md-input at 1 fs
+    # (all 7,008 bonds under SHAKE), 2026-11-29. A flexible X-H bond vibrates with a period
+    # of about 11 fs, and md-input3 has no SHAKE at all.
+    if D['dt'] > 0.5:
+        b = np.asarray(D['conn']['bonds'])
+        ld = np.asarray(D['ldummy'], bool)
+        fz = np.zeros(ld.size, bool) if frozen is None else np.asarray(frozen, bool)
+        moving = ~(ld[b[0]] | ld[b[1]]) & ~(fz[b[0]] & fz[b[1]])
+        rigid = set()
+        if Dj['con']['constrain']:
+            ci, cj = np.asarray(D['con']['con_i']), np.asarray(D['con']['con_j'])
+            rigid = set(zip(np.minimum(ci, cj).tolist(), np.maximum(ci, cj).tolist()))
+        flex = [k for k in np.flatnonzero(moving)
+                if (min(b[0, k], b[1, k]), max(b[0, k], b[1, k])) not in rigid]
+        if flex:
+            m = np.asarray(D['mass'])
+            n_h = sum(1 for k in flex if min(m[b[0, k]], m[b[1, k]]) < 1.5)
+            _emit(f"# WARNING: dt {D['dt']:g} fs with {len(flex)} flexible bonds ({n_h} of them "
+                  f"to H). Steps above 0.5 fs are validated only with every bond constrained "
+                  f"(md-input at 1 fs); a flexible X-H bond has a ~11 fs period.")
 
     # Size capacity from one host build (host build used ONCE, at setup only).
     xnp = np.asarray(D['x'])
@@ -416,11 +578,13 @@ def main(argv=None):
     excl_flat = exclusions_to_flat(D['excl_set'], D['nat'])
     cut_capacity = None
     if args.cut_capacity > 0:
-        from gomd.forces.neighbor_ondevice import count_pairs_within
+        from gomd.forces.neighbor_ondevice import count_pairs_within, round_capacity
         ncut0 = int(count_pairs_within(jnp.asarray(D['x']), jnp.asarray(ii0), jnp.asarray(jj0),
                                        jnp.asarray(D['box']), float((D['rcut'] + 0.05) ** 2)))
-        cut_capacity = int(ncut0 * args.cut_capacity)
-        _emit(f"pairs inside rcut + 0.05 A: {ncut0}; per-step compacted list capacity {cut_capacity}")
+        cut_capacity = round_capacity(int(ncut0 * args.cut_capacity), args.pair_stride)
+        _emit(f"pairs inside rcut + 0.05 A: {ncut0}; per-step compacted list capacity {cut_capacity}"
+              + (f", slots dealt over {args.pair_stride} blocks (--pair-stride)" if args.pair_stride > 1
+                 else ", list order"))
 
     polarization_fn = None
     lp_damp = False; lp_cap = None
@@ -474,7 +638,7 @@ def main(argv=None):
                                                recip_qmu_force=not args.reference_pol_forces,
                                                solver=args.scf_solver, recip=recip,
                                                lp_damping=lp_damp, lp_damping_a=args.lp_damping_a,
-                                               dipole_lr=dipole_lr)
+                                               dipole_lr=dipole_lr, precision=args.pol_precision)
         if dipole_lr:
             npol = int(np.sum(np.asarray(D['pol_data']['alpha_atom']) > 0))
             nex = sum(1 for (i, j) in D['excl_set'] if D['pol_data']['alpha_atom'][i] > 0
@@ -491,7 +655,9 @@ def main(argv=None):
               f"{args.scf_solver} solver, {args.scf_guess} start, "
               f"tolpol {D['pol_data']['tolpol']:g}, max {args.scf_max_iter} iterations"
               + ("; k-space charge-dipole force OMITTED (reference parity)" if args.reference_pol_forces
-                 else "; with k-space charge-dipole force") + ")")
+                 else "; with k-space charge-dipole force")
+              + ("; pair kernels fp32 with fp64 sums (--pol-precision mixed)" if args.pol_precision == 'mixed'
+                 else "; pair kernels fp64") + ")")
         if args.scf_guess == 'predict' and args.scf_solver == 'jacobi':
             _emit("# WARNING: --scf-guess predict with the Jacobi solver can stop at a wrong fixed "
                   "point (E_pol ~24 kcal/mol off from a 1% biased start); use --scf-solver pcg")
@@ -607,9 +773,82 @@ def main(argv=None):
         pol_parts = make_polarization_parts(D, kx, ky, kz, scf_max_iter=args.scf_max_iter,
                                             recip_qmu_force=not args.reference_pol_forces,
                                             solver="pcg", recip=recip, lp_damping=lp_damp,
-                                            lp_damping_a=args.lp_damping_a, dipole_lr=dipole_lr)
+                                            lp_damping_a=args.lp_damping_a, dipole_lr=dipole_lr,
+                                            precision=args.pol_precision)
         _emit("constant potential + polarization: electrode charges and induced dipoles from one "
               "coupled solve (PCG on the dipoles with the electrode response eliminated exactly)")
+
+    # ---------------- dispersion tail and pressure (task 4, N1) ----------------
+    disp_tail = None
+    tail_mode = args.dispersion_tail
+    if tail_mode == 'auto':
+        tail_mode = 'off' if (frozen is not None or args.reference_parity) else 'on'
+    if tail_mode == 'on':
+        if frozen is not None:
+            raise SystemExit('--dispersion-tail on is the bulk (uniform fluid) correction; electrode '
+                             'and slab runs have --slab-dispersion')
+        from gomd.virial import dispersion_tail
+        disp_tail = dispersion_tail(D)
+        _emit(disp_tail['desc'] + "; --dispersion-tail off leaves the vdW truncated, as the reference")
+    elif args.dispersion_tail == 'off' or args.reference_parity:
+        _emit("dispersion tail correction: off (vdW truncated at rc, as the reference)")
+    virial = None
+    if args.pressure_every < 0:
+        raise SystemExit('--pressure-every must be >= 0')
+    if args.pressure_check and args.pressure_every <= 0:
+        raise SystemExit('--pressure-check needs --pressure-every')
+    if args.barostat_check and ens != 'npt':
+        raise SystemExit('--barostat-check needs --ensemble npt')
+    if args.pressure_every > 0 or ens == 'npt':
+        what = '--pressure-every' if ens != 'npt' else '--ensemble npt'
+        if frozen is not None:
+            raise SystemExit(f'{what} is for bulk runs (EDL runs stay NVT at fixed volume)')
+        if args.propagate == 'mlip':
+            raise SystemExit(f'{what}: the MLIP propagation has no virial')
+        if dipole_lr:
+            raise SystemExit(f'{what} with the long-range dipole term (--dipole-lr on) is not '
+                             'supported')
+        from gomd.species import molecules
+        from gomd.virial import make_virial
+        pol_parts_v = None
+        if args.polarizable:
+            from gomd.forces.polarization_full import make_polarization_parts
+            pol_parts_v = make_polarization_parts(
+                D, kx, ky, kz, scf_max_iter=args.scf_max_iter,
+                recip_qmu_force=not args.reference_pol_forces, solver=args.scf_solver, recip=recip,
+                lp_damping=lp_damp, lp_damping_a=args.lp_damping_a)
+        virial = make_virial(Dj, molecules(D)['mol'], recip, pol_parts_v, cut_capacity=cut_capacity)
+        vdesc = (f"molecular virial of {virial['nmol']} molecules (fp64 strain derivative at fixed "
+                 f"dipoles: " + ", ".join(n for n in virial['names'] if n not in ('bonded', 'excl'))
+                 + ") + centre-of-mass kinetic term" + (" + tail" if disp_tail is not None else ""))
+        if args.pressure_every > 0:
+            _emit(f"pressure: every {args.pressure_every} steps; " + vdesc
+                  + (f"; atomic pressure alongside (--pressure-check)" if args.pressure_check else "")
+                  + f" -> {os.path.splitext(args.out)[0]}_pressure.csv")
+        if args.reference_pol_forces and args.polarizable:
+            _emit("# note: --reference-pol-forces drops the k-space charge-dipole force; the virial "
+                  "keeps its energy term, so the pressure does not match those forces")
+    barostat = None
+    if ens == 'npt':
+        from gomd.barostat import make_crescale
+        step0_abs = int(round(t0_ps * 1000.0 / D['dt']))
+        try:
+            barostat = make_crescale(P0_atm, args.compressibility, args.tau_p, args.pcouple_every,
+                                     D['dt'], E['Tset'], seed=args.barostat_seed, step0=step0_abs,
+                                     check=args.barostat_check, coupling=pc_mode, fixed=pc_fixed)
+        except ValueError as e:
+            raise SystemExit(f'--pcouple / --pcouple-fixed: {e}')
+        ntan = len(barostat['labels'])
+        _emit(barostat['desc'] + " (" + vdesc + f", {ntan} forward-mode tangent"
+              + ("s" if ntan > 1 else "") + " per move)"
+              + ("; --barostat-check: the virial again after every move, H_npt in the log"
+                 if args.barostat_check else "")
+              + f"; noise seed {args.barostat_seed} from absolute step {step0_abs}")
+        if pc_mode != 'isotropic':
+            _emit(f"# note: {pc_mode} coupling of a liquid: nothing restores the box shape, so "
+                  f"Lx, Ly, Lz drift apart at constant volume; the run stops if a box length falls "
+                  f"below 2 rlist")
+        _emit(f"# NPT samples (every move) -> {os.path.splitext(args.out)[0]}_npt.csv")
 
     parts = make_md_step(
         Dj, kx, ky, kz, ewself, excl_flat, capacity,
@@ -621,14 +860,22 @@ def main(argv=None):
         cut_capacity=cut_capacity, recip=recip, frozen=frozen,
         cpm=cpm, cross_capacity=cross_capacity, pol_parts=pol_parts,
         cpm_ramp_steps=ramp_steps, cpm_layer_id=layer_id, cpm_nlayer=len(layer_names),
-        poisson=poisson_cfg, cpm_rate=args.cpm_rate, slab_disp=slab_disp)
+        poisson=poisson_cfg, cpm_rate=args.cpm_rate, slab_disp=slab_disp,
+        dynamic_box=args.dynamic_box, disp_tail=disp_tail, virial=virial,
+        pressure_every=args.pressure_every, pressure_atomic=args.pressure_check,
+        barostat=barostat, pair_stride=args.pair_stride)
     force_fn = parts['force_fn']
+    if args.dynamic_box and ens != 'npt':
+        _emit("box: in the step state (--dynamic-box)")
     if args.propagate == 'pff':
         rules = ([f"every {args.rebuild_every} steps"] if args.rebuild_every > 0 else []) + \
                 ([] if args.no_drift_rebuild else
                  [f"whenever a site drifts > {parts['nb_trigger']:.2f} A"])
         _emit(f"neighbor list: rlist {D['rcut'] + args.skin:g} A (skin {args.skin:g}), rebuilt "
-              + " and ".join(rules))
+              + " and ".join(rules)
+              + ("; NPT: the build positions scale with the box, and the drift trigger is lowered "
+                 "by (1 - alpha) rlist / 2 for a compression alpha since the build" if ens == 'npt'
+                 else ""))
 
     @jax.jit
     def pff_fresh(x):
@@ -648,9 +895,11 @@ def main(argv=None):
         x_sites = np.asarray(jax.jit(parts['place_dummies'])(Dj['x']))
         _emit(f"MLIP: {args.mlip}  ({formula(numbers)}; {int((numbers > 0).sum())} atoms sent, "
               f"{D['ndummy']} lone-pair sites excluded)  charge {charge}  spin {args.spin}")
-        if args.mlip == 'uma':
-            _emit(f"MLIP: model {args.mlip_model}  task {args.mlip_task}  settings "
-                  f"{args.mlip_settings}  periodic cell " + ' x '.join(f'{b:.4f}' for b in D['box']) + " A")
+        if args.mlip in ('uma', 'mace'):
+            _emit(f"MLIP: model {args.mlip_model}"
+                  + (f"  task {args.mlip_task}" if args.mlip == 'uma' else '')
+                  + f"  settings {args.mlip_settings}  periodic cell "
+                  + ' x '.join(f'{b:.4f}' for b in D['box']) + " A")
         t0 = time.time()
         provider = MLIPProvider.start(
             args.mlip, numbers, D['box'], x_sites, python=args.mlip_python,
@@ -680,7 +929,7 @@ def main(argv=None):
 
     # ---------------- initial state ----------------
     x0 = Dj['x']
-    if E['nnos'] and ens == 'nvt':
+    if E['nnos'] and ens in ('nvt', 'npt'):
         nhc0 = (J(E['xlogs']), J(E['vlogs']), J(E['glogs']))
     else:
         nhc0 = (jnp.zeros(1), jnp.zeros(1), jnp.zeros(1))
@@ -700,7 +949,8 @@ def main(argv=None):
                              f"compacted capacity {cut_capacity}; raise --cut-capacity")
         _emit(f"Initial {pff_label} PE: {float(pe0):.4f} kcal/mol"
               + (f"  (SCF: {int(comps0['scf_it'])} T.mu products, E_pol "
-                 f"{float(comps0['epol']):.4f})" if args.polarizable else ""))
+                 f"{float(comps0['epol']):.4f})" if args.polarizable else "")
+              + (f"  (includes E_tail {float(comps0['etail']):.4f})" if disp_tail is not None else ""))
         if cpm is not None:
             if int(comps0['ncross']) > cross_capacity:
                 raise SystemExit(f"initial electrode-electrolyte pairs ({int(comps0['ncross'])}) exceed "
@@ -728,17 +978,106 @@ def main(argv=None):
     ke0 = float(nhc_mod.kinetic_energy(Dj['v'], Dj['mass'], (~Dj['ldummy'])[:, None]))
     _emit(f"Initial KE: {ke0:.4f} kcal/mol  T = {nhc_mod.temperature(ke0, E['ndof']):.2f} K")
 
-    nvt = ens == 'nvt'
+    nvt = ens in ('nvt', 'npt')          # the thermostat runs (H_ext)
+    npt = ens == 'npt'
     show_scf = args.polarizable and args.propagate == 'pff'
 
     from gomd.io.restart import write_restart_dir
 
+    def cur_box(S):
+        """The box of state S: S['box'] when it is in the step state, else the input box."""
+        return np.asarray(S['box'], float) if 'box' in S else np.asarray(D['box'], float)
+
     def save_restart(S, nsteps_done):
-        """coords.inp (positions, velocities, NHC state) + the other inputs -> restart_dir."""
+        """coords.inp (positions, velocities, NHC state, the current box) + the other
+        inputs -> restart_dir."""
         nhc_state = tuple(np.asarray(a) for a in S['nhc']) if nvt else None
         write_restart_dir(input_dir_abs, restart_dir, np.asarray(S['x']), np.asarray(S['v']),
-                          D['box'], nhc=nhc_state, time_add_ps=nsteps_done * D['dt'] / 1000.0,
+                          cur_box(S), nhc=nhc_state, time_add_ps=nsteps_done * D['dt'] / 1000.0,
                           klimit=D['klimit'])
+    # ---- pressure samples (task 4, N1) ----
+    press = None
+    V_in = float(np.prod(np.asarray(D['box'], float)))
+    if virial is not None:
+        from gomd.virial import ATM_PER_KCAL_MOL_A3 as _ATM
+        vnames = virial['names']
+        if args.pressure_every > 0:
+            p_path = os.path.splitext(args.out)[0] + '_pressure.csv'
+            press = {'f': open(p_path, 'w'), 'all': [], 'diag': [], 'atomic': [], 'since': [],
+                     'parts': [], 'V': V_in}
+            press['f'].write(f"# GOMD pressure samples, atm. Molecular virial (centres of mass scale) + "
+                             f"centre-of-mass kinetic term" + (" + dispersion tail" if disp_tail else "")
+                             + f"; every {args.pressure_every} steps; step counts from this run's start, "
+                             f"time_ps is the run clock (starts at {t0_ps:.3f} ps). P_<term> = mean of the "
+                             f"diagonal of that term's virial / V (V_A3: the volume at that step)\n")
+            press['f'].write("step,time_ps,P,Pxx,Pyy,Pzz,P_kin," + ",".join(f"P_{n}" for n in vnames
+                                                                              if n not in ('bonded', 'excl'))
+                             + ",P_tail,V_A3" + (",P_atomic,P_atomic_kin,P_constraint"
+                                                 if args.pressure_check else "") + "\n")
+
+        def press_eval(pr, V):
+            """(P (3,) diag, kinetic, per-term means, tail, atomic or None) in atm."""
+            W = np.asarray(pr['W'], float); K = np.asarray(pr['K'], float)
+            wt = float(disp_tail['virial'](V)) if disp_tail is not None else 0.0
+            Pd = (K + W.sum(axis=0) + wt) / V * _ATM
+            terms = {n: float(W[k].mean()) / V * _ATM for k, n in enumerate(vnames)}
+            atom = None
+            if 'W_at' in pr:
+                Wa = np.asarray(pr['W_at'], float); Ka = np.asarray(pr['K_at'], float)
+                Wc = np.asarray(pr['Wc'], float)
+                atom = (float(((Ka + Wa.sum(axis=0) + Wc + wt) / V * _ATM).mean()),
+                        float(Ka.mean() / V * _ATM), float(Wc.mean() / V * _ATM))
+            return Pd, float(K.mean() / V * _ATM), terms, wt / V * _ATM, atom
+
+        def press_sample(step, pr, V=None):
+            V = press['V'] if V is None else float(V)
+            Pd, pk, terms, pt, atom = press_eval(pr, V)
+            P = float(Pd.mean())
+            press['all'].append(P); press['diag'].append(Pd); press['since'].append(P)
+            press['parts'].append([pk] + [terms[n] for n in vnames] + [pt])
+            if atom is not None:
+                press['atomic'].append(atom[0])
+            press['f'].write(f"{step},{t0_ps + step * D['dt'] / 1000.0:.6f},{P:.4f},"
+                             + ",".join(f"{v:.4f}" for v in Pd) + f",{pk:.4f},"
+                             + ",".join(f"{terms[n]:.4f}" for n in vnames if n not in ('bonded', 'excl'))
+                             + f",{pt:.4f},{V:.4f}"
+                             + ("," + ",".join(f"{v:.4f}" for v in atom) if atom is not None else "")
+                             + "\n")
+
+        # the input state: positions, velocities, step-0 dipoles (molecular terms only)
+        S_p = dict(S0, box=jnp.asarray(D['box'], jnp.float64)) if args.dynamic_box else S0
+        pr0 = jax.jit(parts['pressure_terms'])({'S': S_p, 'mu': mu, 'idx_i': idx_i0,
+                                                'idx_j': idx_j0, 'fphys': f0})
+        Pd0, pk0, terms0, pt0, _ = press_eval({'W': pr0['W'], 'K': pr0['K']}, V_in)
+        _emit(f"Initial pressure: {Pd0.mean():+.1f} atm (xx {Pd0[0]:+.1f}, yy {Pd0[1]:+.1f}, zz "
+              f"{Pd0[2]:+.1f}); kinetic {pk0:+.1f}, "
+              + ", ".join(f"{n} {terms0[n]:+.1f}" for n in vnames if n not in ('bonded', 'excl'))
+              + (f", tail {pt0:+.1f}" if disp_tail is not None else "") + " atm")
+
+    # ---- NPT samples (task 4, N2) ----
+    npt_st = None
+    if npt:
+        from gomd.barostat import density_g_cm3, compressibility_from_volume
+        m_tot = float(np.sum(np.asarray(D['mass'])[~np.asarray(D['ldummy'], bool)]))
+        n_path = os.path.splitext(args.out)[0] + '_npt.csv'
+        g_lab = barostat['labels']; g_n = np.asarray(barostat['ng'], float)
+        multi = len(g_lab) > 1
+        npt_st = {'f': open(n_path, 'w'), 'path': n_path, 'm': m_tot, 'P': [], 'V': [],
+                  'since': [], 'H': [], 'Pg': [], 'L': [], 'lab': g_lab, 'n': g_n}
+        npt_st['f'].write(f"# GOMD NPT samples at every barostat move (every {args.pcouple_every} steps): "
+                          f"the volume and the molecular pressure P_int (atm) of the state the move is "
+                          f"drawn from (the move is applied in the next step). P0 {P0_atm:g} atm, "
+                          f"tau_p {args.tau_p:g} ps, compressibility {args.compressibility:g} 1/atm, "
+                          f"coupling {pc_mode}" + (f", fixed {pc_fixed}" if pc_fixed else "")
+                          + f" (groups {' '.join(g_lab)}). P_atm: the mean over the coupled axes"
+                          + ("; P_<group>_atm: each group's P_g" if multi else "")
+                          + f". step counts from this run's start; time_ps is the run clock (starts at "
+                          f"{t0_ps:.3f} ps). Total mass {m_tot:.4f} g/mol\n")
+        npt_st['f'].write("step,time_ps,V_A3,Lx_A,Ly_A,Lz_A,density_g_cm3,P_atm"
+                          + "".join(f",P_{l}_atm" for l in g_lab if multi) + "\n")
+        _emit(f"Initial volume: {V_in:.3f} A^3, density {density_g_cm3(m_tot, V_in):.5f} g/cm^3 "
+              f"(mass {m_tot:.3f} g/mol)")
+
     scf_hdr = f" {'scf_it':>7}" if show_scf else ""
     if cpm is not None:
         scf_hdr += f" {'Q_lower':>10} {'Q_upper':>10}"
@@ -750,6 +1089,11 @@ def main(argv=None):
             cons_lab = (('H_ext' if nvt else 'TE') + ('+W_psi' if ramp_steps > 0 else '')
                         + ('-W_q' if damped else ''))
             scf_hdr += f" {cons_lab:>16}"
+    if npt:
+        scf_hdr += (f" {'V_A3':>12} {'rho':>8} {'P_atm':>9}"
+                    + (f" {'H_npt':>14}" if args.barostat_check else ""))
+    elif virial is not None:
+        scf_hdr += f" {'P_atm':>9}"
     if nvt:
         _emit(f"{'step':>6} {'PE':>14} {'KE':>12} {'TE':>14} {'T':>9} {'H_ext':>14}{scf_hdr} {'ms/step':>10}")
     else:
@@ -822,7 +1166,9 @@ def main(argv=None):
         sums = {k: np.asarray(v, float) for k, v in jax.device_get(pois).items()}
         return write_profiles(pre, sums, meta)
 
-    def row(step, pe, ke, hext, ms, scf=float('nan'), qe=None, ramp=None, damp=None):
+    def row(step, pe, ke, hext, ms, scf=float('nan'), qe=None, ramp=None, damp=None, p=None,
+            nptv=None):
+        """nptv: (V, P or None, H_npt or None) for the NPT columns."""
         te = pe + ke
         s = f" {scf:>7.2f}" if show_scf else ""
         if qe is not None:
@@ -838,6 +1184,14 @@ def main(argv=None):
             W -= W_q
         if ramp is not None or damp is not None:
             s += f" {((hext if nvt else te) + W):>16.4f}"
+        if npt:
+            Vn, Pn, Hn = nptv
+            s += (f" {Vn:>12.2f} {density_g_cm3(npt_st['m'], Vn):>8.5f}"
+                  + (f" {Pn:>+9.1f}" if Pn is not None else f" {'-':>9}")
+                  + ((f" {Hn:>14.4f}" if Hn is not None else f" {'-':>14}") if args.barostat_check
+                     else ""))
+        elif press is not None:
+            s += f" {p:>+9.1f}" if p is not None else f" {'-':>9}"
         if nvt:
             T = nhc_mod.temperature(ke, E['ndof'])
             return f"{step:>6} {pe:>14.4f} {ke:>12.4f} {te:>14.4f} {T:>9.2f} {hext:>14.4f}{s} {ms:>10.1f}"
@@ -983,13 +1337,55 @@ def main(argv=None):
                       f"{int(nb['missed'])} pairs inside rcut (peak drift so far "
                       f"{math.sqrt(float(nb['disp2_peak'])):.3f} A; skin/2 = {args.skin/2:g} A)")
             nb_last = nb
+            if press is not None:
+                st = np.arange(done - n + 1, done + 1)
+                selp = np.flatnonzero(st % args.pressure_every == 0)
+                if selp.size:
+                    hp = jax.device_get(hist['press'])
+                    hv = np.asarray(hist['vol']) if npt else None
+                    for k in selp:
+                        press_sample(int(st[k]), {kk: vv[k] for kk, vv in hp.items()},
+                                     None if hv is None else hv[k])
+                    press['f'].flush()
+            if npt:
+                st = np.arange(done - n + 1, done + 1)
+                selc = np.flatnonzero((st + barostat['step0']) % args.pcouple_every == 0)
+                if selc.size:
+                    hbox = np.asarray(hist['box'])[selc]
+                    hvol = np.asarray(hist['vol'])[selc]
+                    hPg = np.asarray(hist['p_int']).reshape(n, -1)[selc] * _ATM      # (k, G)
+                    hP = hPg @ npt_st['n'] / npt_st['n'].sum()        # mean over the coupled axes
+                    for k in range(selc.size):
+                        s_ = int(st[selc[k]])
+                        npt_st['f'].write(f"{s_},{t0_ps + s_ * D['dt'] / 1000.0:.6f},{hvol[k]:.4f},"
+                                          + ",".join(f"{L:.8f}" for L in hbox[k])
+                                          + f",{density_g_cm3(npt_st['m'], hvol[k]):.6f},{hP[k]:.3f}"
+                                          + ("".join(f",{p:.3f}" for p in hPg[k]) if len(npt_st['lab']) > 1
+                                             else "") + "\n")
+                    npt_st['f'].flush()
+                    npt_st['P'].extend(hP.tolist()); npt_st['V'].extend(hvol.tolist())
+                    npt_st['Pg'].extend(hPg.tolist()); npt_st['L'].extend(hbox.tolist())
+                    npt_st['since'].extend(hP.tolist())
+                if args.barostat_check:
+                    npt_st['H'].append((done, float(hist['hnpt'][-1])))
+                # a liquid's box shape is free under semi-isotropic / anisotropic coupling:
+                # stop before a box length drops below twice the list radius (minimum image)
+                Lmin = float(np.min(np.asarray(hist['box'])[-1]))
+                if Lmin < 2.0 * (D['rcut'] + args.skin):
+                    _emit(f"# ERROR: by step {done} a box length is {Lmin:.3f} A, below twice the "
+                          f"neighbor-list radius ({2.0 * (D['rcut'] + args.skin):g} A): the minimum-image "
+                          f"pair terms are no longer valid. The run is stopped; use isotropic coupling "
+                          f"or fix that axis")
+                    exit_code = 2
+                    nb_last = nb
+                    break
             if (restart_dir and args.restart_every and done < args.steps
                     and done // args.restart_every > (done - n) // args.restart_every):
                 save_restart(carry['S'], done)
                 if poisson_cfg is not None:
                     write_poisson(carry['pois'], done)
             if traj is not None and done % args.traj_every == 0:
-                traj.write(np.asarray(carry['S']['x']), D['box'])
+                traj.write(np.asarray(carry['S']['x']), cur_box(carry['S']))
             if args.compare_every and (done % args.compare_every == 0 or done == args.steps):
                 compare(done, carry['S']['x'], carry['pe'], carry['fphys'])
             if done % args.print_every == 0 or done == args.steps:
@@ -999,7 +1395,17 @@ def main(argv=None):
                           qe=((float(hist['qlow'][-1]), float(hist['qup'][-1]))
                               if cpm is not None else None),
                           ramp=((ramp_state['s'], ramp_state['W']) if ramp_steps > 0 else None),
-                          damp=((damp_state['dv_el'], damp_state['W']) if damped else None)))
+                          damp=((damp_state['dv_el'], damp_state['W']) if damped else None),
+                          p=(float(np.mean(press['since'])) if press is not None and press['since']
+                             else None),
+                          nptv=((float(hist['vol'][-1]),
+                                 float(np.mean(npt_st['since'])) if npt_st['since'] else None,
+                                 float(hist['hnpt'][-1]) if args.barostat_check else None)
+                                if npt else None)))
+                if press is not None:
+                    press['since'] = []
+                if npt:
+                    npt_st['since'] = []
                 d_extra = int(nb['nextra']) - int(nb_printed['nextra'])
                 if d_extra > 0:
                     _emit(f"# nb: {int(nb['nbuild']) - int(nb_printed['nbuild'])} rebuilds since the "
@@ -1019,6 +1425,64 @@ def main(argv=None):
                            f"{cut_capacity} ({ncut_max / cut_capacity:.0%})")
         if show_scf and done:
             nb_summary += f"\n# SCF: {scf_tot / done:.2f} T.mu products per step on average"
+        if press is not None and press['all']:
+            P = np.asarray(press['all']); Pd = np.asarray(press['diag'])
+            parts_m = np.asarray(press['parts']).mean(axis=0)
+
+            def _se(a, nb=5):
+                """' +- e' with e the standard error from nb block means ('' if too few)."""
+                if len(a) < 2 * nb:
+                    return ''
+                bm = [b.mean() for b in np.array_split(np.asarray(a), nb)]
+                return f" +- {float(np.std(bm, ddof=1) / np.sqrt(nb)):.1f}"
+            labels = ['kinetic'] + list(vnames) + ['tail']
+            nb_summary += (f"\n# pressure: {P.size} samples every {args.pressure_every} steps, mean "
+                           f"{P.mean():+.1f}{_se(P)} atm"
+                           + (" (standard error from 5 block means), " if _se(P) else ", ") +
+                           f"xx {Pd[:, 0].mean():+.1f}, yy {Pd[:, 1].mean():+.1f}, zz {Pd[:, 2].mean():+.1f}; "
+                           + ", ".join(f"{l} {v:+.1f}" for l, v in zip(labels, parts_m)
+                                       if l not in ('bonded', 'excl')
+                                       and not (l == 'tail' and disp_tail is None))
+                           + f" atm -> {os.path.basename(p_path)}")
+            if press['atomic']:
+                A = np.asarray(press['atomic'])
+                nb_summary += (f"\n# atomic pressure (--pressure-check): mean {A.mean():+.1f}{_se(A)} "
+                               f"atm; molecular - atomic {np.mean(P - A):+.1f}{_se(P - A)} atm")
+        if npt and npt_st['P']:
+            Pn = np.asarray(npt_st['P']); Vn = np.asarray(npt_st['V'])
+            rho = density_g_cm3(npt_st['m'], Vn)
+
+            def _se5(a, fmt):
+                """' +- e' from 5 block means ('' with fewer than 10 samples)."""
+                if len(a) < 10:
+                    return ''
+                bm = [b.mean() for b in np.array_split(np.asarray(a), 5)]
+                return " +- " + format(float(np.std(bm, ddof=1) / np.sqrt(5)), fmt)
+            nb_summary += (f"\n# NPT: {Pn.size} barostat moves every {args.pcouple_every} steps; P_int mean "
+                           f"{Pn.mean():+.1f}{_se5(Pn, '.1f')} atm (target {P0_atm:g}); V mean "
+                           f"{Vn.mean():.1f}{_se5(Vn, '.1f')} A^3 (input {V_in:.1f}, last {Vn[-1]:.1f}), "
+                           f"density {rho.mean():.5f}{_se5(rho, '.5f')} g/cm^3; whole run, equilibration "
+                           f"included (gomd/tools/npt_stats.py --discard for the production part) -> "
+                           f"{os.path.basename(npt_st['path'])}")
+            if len(npt_st['lab']) > 1 or pc_fixed:
+                Pg = np.asarray(npt_st['Pg']); Ln = np.asarray(npt_st['L'])
+                nb_summary += (f"\n# NPT {pc_mode} coupling" + (f" (fixed {pc_fixed})" if pc_fixed else "")
+                               + ": " + ", ".join(f"P_{l} {Pg[:, k].mean():+.1f}{_se5(Pg[:, k], '.1f')} atm"
+                                                  for k, l in enumerate(npt_st['lab']))
+                               + "; box " + " x ".join(f"{Ln[-1, a]:.3f}" for a in range(3))
+                               + " A at the end (mean " + " x ".join(f"{Ln[:, a].mean():.3f}" for a in range(3))
+                               + f"; Lx/Lz {Ln[0, 0] / Ln[0, 2]:.4f} -> {Ln[-1, 0] / Ln[-1, 2]:.4f})")
+            nb_summary += (f"\n# NPT volume fluctuation over the whole run: rms {Vn.std():.1f} A^3, "
+                           f"<dV^2>/(kT <V>) = {compressibility_from_volume(Vn, E['Tset']):.3g} 1/atm "
+                           f"(the compressibility when all three axes are free; meaningful only after "
+                           f"equilibration)")
+            if args.barostat_check and len(npt_st['H']) >= 3:
+                th = np.array([t0_ps + s * D['dt'] / 1000.0 for s, _ in npt_st['H']])
+                hh = np.array([h for _, h in npt_st['H']])
+                slope = float(np.polyfit(th, hh, 1)[0])
+                nb_summary += (f"\n# H_npt (--barostat-check): {hh[0]:.4f} -> {hh[-1]:.4f} kcal/mol over "
+                               f"{th[-1] - th[0]:.2f} ps, fitted slope {slope:+.4f} kcal/mol/ps "
+                               f"({len(hh)} log lines)")
     else:
         # ---------- MLIP: host loop, MLIP between the two jit'd halves ----------
         pre = jax.jit(parts['pre_force'])
@@ -1059,6 +1523,10 @@ def main(argv=None):
         _emit(nb_summary)
     if chg_f is not None:
         chg_f.close()
+    if press is not None:
+        press['f'].close()
+    if npt_st is not None:
+        npt_st['f'].close()
     if args.propagate == 'pff' and traj is not None:
         _emit(f"# trajectory: {traj.nframes} frames -> {traj.path}")
         traj.close()

@@ -113,6 +113,34 @@ def _field_pairs_tab(x, q, idx_i, idx_j, box, el, alpha, rcut2,
     return E
 
 
+@partial(jax.jit, static_argnames=('nat', 'apply_cut'))
+def _field_pairs_exact(x, q, idx_i, idx_j, box, el, alpha, rcut2, scale, apply_cut, nat):
+    """_field_pairs_tab with the exact erfc and exp instead of the linear-interpolated
+    tables (task 4, N1: the virial differentiates this field with respect to a box
+    strain; the derivative of a piecewise-linear table is a step function, while the
+    hand-written forces use the analytic derivative). The field itself differs from
+    the tabulated one by the interpolation error, ~1e-8 relative."""
+    xi = x[idx_i]; xj = x[idx_j]
+    d = _min_image_ref(xj - xi, box, el)
+    z = jnp.sum(d * d, axis=1)
+    good = z > 1e-10
+    if apply_cut:
+        good = good & (z <= rcut2)
+    good = good & (idx_i != idx_j)
+    r = jnp.sqrt(jnp.where(good, z, 1.0))
+    rinv = 1.0 / r
+    zinv = rinv * rinv
+    alphar = alpha * r
+    twoalphapi = 2.0 * alpha / jnp.sqrt(PI)
+    fact = (jax.scipy.special.erfc(alphar) * rinv + twoalphapi * jnp.exp(-alphar * alphar)) * zinv * scale
+    fact = jnp.where(good, fact, 0.0)
+    ci = q[idx_i]; cj = q[idx_j]
+    E = jnp.zeros((nat, 3), x.dtype)
+    E = E.at[jnp.where(good, idx_i, nat)].add(-(fact * cj)[:, None] * d, mode='drop')
+    E = E.at[jnp.where(good, idx_j, nat)].add((fact * ci)[:, None] * d, mode='drop')
+    return E
+
+
 # ---------------------------------------------------------------------------
 # erf-based corrections (exclusion + 1-4) — A&S polynomial erfc
 # ---------------------------------------------------------------------------

@@ -58,7 +58,9 @@ def write_coords(template, path, x, v, box, nhc=None, time_add_ps=0.0):
             m = re.search(r'Time\s*=\s*([-+0-9.eEdD]+)', line)
             if m and time_add_ps:
                 t_new = float(m.group(1).replace('D', 'e').replace('d', 'e')) + time_add_ps
-                line = line[:m.start(1)] + f"{t_new:.3f}" + line[m.end(1):]
+                # 1e-6 ps: the step count since t = 0 must survive (the NPT barostat's
+                # noise is keyed by the absolute step; 3 decimals lose half steps at 0.5 fs)
+                line = line[:m.start(1)] + f"{t_new:.6f}" + line[m.end(1):]
             out.append(line)
             continue
         if k < 2 * nat:

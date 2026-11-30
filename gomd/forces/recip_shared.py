@@ -55,24 +55,37 @@ def make_recip(box, q, kx, ky, kz, alpha, slab=False):
     splitting parameter. slab: add the planar dipole term (module docstring).
 
     Returns a dict of functions (pure, jit-able):
-        tables(x) -> rt   {'cos','sin' (nat,nk), 'C','S' (nk,), 'field' (nat,3)}
+        tables(x, box=None) -> rt   {'cos','sin' (nat,nk), 'C','S' (nk,), 'field' (nat,3)}
         energy(rt) -> reciprocal energy before the self term (COULOMB applied)
         force(rt)  -> classical reciprocal force (nat,3) (COULOMB applied)
         qmu_grad(rt, mu) -> d/dx sum_i mu_i . E_recip,i at fixed mu (no COULOMB)
+
+    tables(x, box=b) (task 4, N0): the box-dependent factors (V, k = 2 pi n / L,
+    the Gaussian weights) are computed from the traced box b instead of the one
+    given here, and travel in rt, so energy, force and qmu_grad follow it. The
+    integer k set is the same for every box. Without box the built-in factors
+    are used, exactly as before.
     """
     kxn = np.asarray(kx, dtype=np.int64); kyn = np.asarray(ky, dtype=np.int64)
     kzn = np.asarray(kz, dtype=np.int64)
     box = jnp.asarray(box, dtype=jnp.float64)
     q = jnp.asarray(q, dtype=jnp.float64)
-    vol = box[0] * box[1] * box[2]
-    twopifact = 2.0 * PI / vol
-    elfact = 2.0 * twopifact
-    front = 2.0 * PI / box
-    H = jnp.stack([jnp.asarray(kxn) * front[0], jnp.asarray(kyn) * front[1],
-                   jnp.asarray(kzn) * front[2]], axis=1)                 # (nk,3)
-    rk2 = jnp.sum(H * H, axis=1)
-    akvec = 2.0 * jnp.exp(-rk2 / (4.0 * alpha * alpha)) / rk2
-    P = akvec * elfact
+    kint = [jnp.asarray(kxn), jnp.asarray(kyn), jnp.asarray(kzn)]
+
+    def factors(b):
+        """Box-dependent factors: V-scaled prefactors, k vectors H, the weights."""
+        vol = b[0] * b[1] * b[2]
+        twopifact = 2.0 * PI / vol
+        elfact = 2.0 * twopifact
+        front = 2.0 * PI / b
+        H = jnp.stack([kint[0] * front[0], kint[1] * front[1], kint[2] * front[2]], axis=1)
+        rk2 = jnp.sum(H * H, axis=1)
+        akvec = 2.0 * jnp.exp(-rk2 / (4.0 * alpha * alpha)) / rk2
+        return {'box': b, 'twopifact': twopifact, 'elfact': elfact, 'H': H, 'akvec': akvec,
+                'P': akvec * elfact}
+
+    F0 = factors(box)
+    twopifact, elfact, H, akvec, P = F0['twopifact'], F0['elfact'], F0['H'], F0['akvec'], F0['P']
 
     # per-axis integer ranges and gather indices into the per-axis tables
     rng = []
@@ -80,8 +93,18 @@ def make_recip(box, q, kx, ky, kz, alpha, slab=False):
         lo, hi = int(kn.min()), int(kn.max())
         rng.append((jnp.arange(lo, hi + 1, dtype=jnp.float64), jnp.asarray(kn - lo, dtype=jnp.int32)))
 
-    def tables(x):
-        t = x * (2.0 * PI / box)                                          # (nat,3)
+    def tables(x, box=None):
+        if box is not None:
+            return _tables(x, factors(jnp.asarray(box, jnp.float64)), dyn=True)
+        return _tables(x, F0, dyn=False)
+
+    def _f(rt):
+        """The factors the tables were built with (the built-in ones unless dynamic)."""
+        return rt.get('fac', F0)
+
+    def _tables(x, Fb, dyn):
+        P, H, elfact, b = Fb['P'], Fb['H'], Fb['elfact'], Fb['box']
+        t = x * (2.0 * PI / b)                                            # (nat,3)
         cs = []
         for a, (m, idx) in enumerate(rng):
             ang = t[:, a:a + 1] * m[None, :]                              # (nat, n_a)
@@ -99,18 +122,24 @@ def make_recip(box, q, kx, ky, kz, alpha, slab=False):
             field = field.at[:, 2].add(-elfact * Mz)
         else:
             Mz = jnp.zeros((), x.dtype)
-        return {'cos': cos, 'sin': sin, 'C': C, 'S': S, 'field': field, 'Mz': Mz}
+        rt = {'cos': cos, 'sin': sin, 'C': C, 'S': S, 'field': field, 'Mz': Mz}
+        if dyn:
+            rt['fac'] = Fb
+        return rt
 
     def energy(rt):
-        e = jnp.sum((rt['C'] ** 2 + rt['S'] ** 2) * akvec) * twopifact
+        Fb = _f(rt)
+        e = jnp.sum((rt['C'] ** 2 + rt['S'] ** 2) * Fb['akvec']) * Fb['twopifact']
         if slab:
-            e = e + twopifact * rt['Mz'] ** 2
+            e = e + Fb['twopifact'] * rt['Mz'] ** 2
         return e * COULOMB_CONST
 
     def force(rt):
         return rt['field'] * (q[:, None] * COULOMB_CONST)
 
     def qmu_grad(rt, mu):
+        Fb = _f(rt)
+        P, H, elfact = Fb['P'], Fb['H'], Fb['elfact']
         mu = jax.lax.stop_gradient(mu)
         cos, sin, C, S = rt['cos'], rt['sin'], rt['C'], rt['S']
         m = mu @ H.T                                                      # (nat,nk)

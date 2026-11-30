@@ -79,11 +79,21 @@ def main(argv=None):
     ap.add_argument('--top', type=int, default=30)
     ap.add_argument('--logdir', default='/tmp/gomd_trace')
     ap.add_argument('--out', default=None)
+    ap.add_argument('--pol-precision', choices=['mixed', 'fp64'], default='mixed',
+                    help="main_scan's --pol-precision (default mixed)")
+    ap.add_argument('--pair-stride', type=int, default=32, help="main_scan's --pair-stride (default 32)")
+    ap.add_argument('--kspace', choices=['explicit', 'pme'], default='pme',
+                    help="main_scan's --kspace (default pme; explicit = mdrun.params kmax)")
+    ap.add_argument('--pme-spacing', type=float, default=1.0)
+    ap.add_argument('--pme-order', type=int, default=6)
     ap.add_argument('--command-buffers', action='store_true',
-                    help='keep XLA command buffers (CUDA graphs); they hide the individual '
-                         'kernels from the trace, so they are off by default here')
+                    help="use main_scan's default XLA command buffers (gomd/xla_flags.py); they "
+                         'hide the individual kernels from the trace, so they are off by default here')
     args = ap.parse_args(argv)
-    if not args.command_buffers:
+    if args.command_buffers:
+        from gomd import xla_flags
+        print(xla_flags.apply('on'))
+    else:
         os.environ['XLA_FLAGS'] = (os.environ.get('XLA_FLAGS', '') +
                                    ' --xla_gpu_enable_command_buffer=').strip()
     from jax import config as jc
@@ -117,6 +127,12 @@ def main(argv=None):
     Dj = build_Dj(D); Dj['con']['tol'] = 1e-12
     kxn, kyn, kzn = build_kvectors(D['box'], *D['klimit'])
     recip = make_recip(D['box'], D['q'], kxn, kyn, kzn, D['alpha'])
+    kdesc = f"explicit k {'/'.join(str(k) for k in D['klimit'])}"
+    if args.kspace == 'pme':
+        from gomd.forces.pme import make_recip_pme
+        recip = make_recip_pme(D['box'], D['q'], D['alpha'], spacing=args.pme_spacing,
+                               order=args.pme_order)
+        kdesc = recip['desc']
     kx, ky, kz = jnp.asarray(kxn), jnp.asarray(kyn), jnp.asarray(kzn)
     ewself = self_energy(D['q'], D['alpha'])
     ii_h, jj_h = build_neighbor_pairs(np.asarray(D['x']), D['box'], D['rcut'], skin=1.0,
@@ -128,13 +144,15 @@ def main(argv=None):
     if args.polarizable:
         from gomd.forces.polarization_full import make_polarization_fn
         D['pol_data']['tolpol'] = args.tolpol
-        pol_fn = make_polarization_fn(D, kx, ky, kz, scf_max_iter=300, solver='pcg', recip=recip)
+        pol_fn = make_polarization_fn(D, kx, ky, kz, scf_max_iter=300, solver='pcg', recip=recip,
+                                      precision=args.pol_precision)
     nhc = (nhc_mod.make_nhc_params(E['Tset'], E['ndof'], E['nnos'], E['qfreq'], D['dt'])
            if args.ensemble == 'nvt' else None)
     parts = make_md_step(Dj, kx, ky, kz, ewself, exclusions_to_flat(D['excl_set'], nat), capacity,
                          100, float((D['rcut'] + 1.0) ** 2), polarization_fn=pol_fn,
                          use_aspc=args.polarizable, nhc_params=nhc, natreal=E['natreal'],
-                         skin=1.0, drift_rebuild=True, cut_capacity=int(ncut0 * 1.10), recip=recip)
+                         skin=1.0, drift_rebuild=True, cut_capacity=int(ncut0 * 1.10), recip=recip,
+                         pair_stride=args.pair_stride)
     x0 = jax.jit(parts['place_dummies'])(Dj['x'])
     ii, jj, cnt = parts['rebuild'](x0)
     x0, pe0, f0, comps0, mu0 = jax.jit(parts['force_fn'])(x0, ii, jj)
@@ -150,7 +168,8 @@ def main(argv=None):
          f"{jax.devices()[0].device_kind}")
     emit(f"# {'polarizable' if args.polarizable else 'classical'} {args.ensemble.upper()}, "
          f"{n} steps in lax.scan, tolpol {args.tolpol:g} (PCG + predict), drift rebuilds, "
-         f"rcut compaction, shared k-space")
+         f"rcut compaction (pair stride {args.pair_stride}), shared k-space ({kdesc})"
+         + (f", pol pair kernels {args.pol_precision}" if args.polarizable else ''))
     t0 = time.perf_counter()
     c1, _ = run(carry0, nsteps=n); block(c1)
     emit(f"# compile + first run {time.perf_counter() - t0:.1f} s")

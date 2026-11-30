@@ -38,6 +38,7 @@ the Python 3.8 grammar of the older OSC Pitzer environment (V100, JAX 0.4.13).
 | M5 | NVT (Nose–Hoover chain); MLIP provider (UMA via fairchem) run alongside the PFF or driving the dynamics; Colab runner; self-test | done (UMA validated on a Colab L4, §4.22) |
 | M6 | Constant-potential electrodes: fixed electrodes, slab (2D) Ewald, PME, constant potential coupled to the induced dipoles | P0–P5 done and validated (§4.23–4.29) |
 | M6, P6–P7 | Production outputs, lone-pair Thole damping, and the long-range dipole–dipole term for slab runs (APPLE&P short range + full dipole Ewald, the electrode default) | done and validated (§4.30–4.36); production runs under way (§4.37–4.38) |
+| Task 4 | Virial and NPT (C-rescale barostat; EDL runs stay NVT) | N0 (box in the step state), N1 (virial, pressure, bulk dispersion tail), N2 (C-rescale barostat, `--ensemble npt`) and N3 (semi-isotropic and anisotropic coupling, fixed axes, PME in NPT) done and validated (§4.39–4.42) |
 
 Measured on the RTX 5070 Laptop GPU, 2026-11-17 to 11-25 (NVE runs of
 200–2,000 steps, and NVT production runs; §7 has the history):
@@ -51,6 +52,10 @@ Measured on the RTX 5070 Laptop GPU, 2026-11-17 to 11-25 (NVE runs of
 | `md-input3` | polarizable, constant potential at 2 V (tolpol 1e-9) | **64** (69 before P4) |
 | `md-input3` | production settings: the above + NVT, dispersion, lone-pair damping (§4.31), real-space dipole–dipole only (`--dipole-lr off`) | **69.5** (≈39 h per ns) |
 | `md-input3` | production settings with the long-range dipole–dipole term, the slab default since P7 (tolpol 1e-10; §4.36) | **94.8** (52.7 h per ns) |
+
+Since 2026-11-29 (XLA command buffers, fp32 polarization pair kernels with fp64 sums, strided
+pair order; §4.44–4.45; NVT, runs alternated): `md-input` 5.1 ms/step classical and 15.5–16.8
+polarizable, `md-input3` production settings with the long-range term **68.4** (38.0 h per ns).
 
 On a Colab L4 the production settings without the long-range term ran at
 81 ms/step (44.9 h per ns; the notebook's cell 12 benchmark, 2026-11-20,
@@ -68,7 +73,9 @@ The 2026-11-16 release also changes two defaults for energy conservation
 energy ring by ±4 kcal/mol every other step) and the k-space charge–dipole
 polarization force, which the reference omits. Two later defaults also depart
 from the reference: Thole damping of the lone-pair fields (`--lp-damping`, §4.31)
-and, in slab runs, the long-range dipole–dipole term (`--dipole-lr`, §4.34).
+and, in slab runs, the long-range dipole–dipole term (`--dipole-lr`, §4.34). Since
+2026-11-29 the k-space sum is smooth PME in bulk too (§4.47), not the reference's
+explicit-k sum with the input's kmax (`--kspace explicit`).
 `--reference-parity` restores the reference behaviour; §4.19 lists everything it
 switches.
 
@@ -86,6 +93,8 @@ GOMD/
 │   ├── mlip_md.py                 # MLIP-only MD on lone-pair-free systems from extended XYZ (§4.22)
 │   ├── integrator_scan.py         # MD step (pre_force / force / post_force) + lax.scan runner
 │   ├── thermostat.py              # Nose–Hoover chain (NVT), port of the reference
+│   ├── virial.py                  # molecular virial, pressure, dispersion tail, molecular scaling (§4.40)
+│   ├── barostat.py                # C-rescale barostat for NPT (§4.41)
 │   ├── electrodes.py              # electrode selection, graphene snapping, slab box (§4.23)
 │   ├── cpm.py                     # constant-potential electrode charges (§4.26–4.29)
 │   ├── poisson.py                 # laterally averaged charge density, field and potential along z (§4.28)
@@ -96,7 +105,8 @@ GOMD/
 │   ├── tools/
 │   │   ├── merge_segments.py      # join restart segments of one electrode run (§4.30)
 │   │   ├── felt_field.py          # which field the induced dipoles feel (§4.32)
-│   │   └── edl_check.py           # progress check of an electrode run against a reference (§4.37)
+│   │   ├── edl_check.py           # progress check of an electrode run against a reference (§4.37)
+│   │   └── npt_stats.py           # <P>, <V>, density, compressibility of an NPT run (§4.41)
 │   ├── tests/                     # check and benchmark scripts (docs/testing-and-performance.md lists them)
 │   ├── mlip/
 │   │   ├── client.py              # MLIPProvider: x -> (E kcal/mol, F kcal/mol/Å), starts the server
@@ -522,7 +532,8 @@ so NVE at `--reference-parity` is bit-identical to the Nov 9 engine.
   At tolpol 1e-8 that averages 2.3 T·μ products per step.
   `--scf-guess cold` starts from μ = 0 each step, which the Jacobi solver
   needs (§6).
-- NPT is refused (§6).
+- NPT (2026-11-28): the C-rescale barostat move sits between the drift and the
+  force evaluation (§4.41).
 
 ### 4.16 `thermostat.py` — Nose–Hoover chain (M5)
 - Port of the reference `init_thermostat` / `init_integration` /
@@ -607,10 +618,19 @@ default; `--gpu` uses the JAX default backend) builds its reference from
    passes: classical reciprocal energy and force, the SCF field, and the
    k-space Q–μ force in closed form against autodiff (relative 1e-10);
    - 8b. smooth PME (spacing 1 Å, order 8) against a converged explicit-k
-     sum with kmax 14/14/14 (relative 1e-5).
+     sum with kmax 14/14/14 (relative 1e-5);
+   - 8c. (2026-11-28, task 4 N3) PME at a traced, changed box against a pass
+     built for that box (relative 1e-12);
+9. (2026-11-28, task 4 N1) the molecular virial against central differences
+   of the classical PE under molecular scaling, and its reciprocal term under
+   affine scaling against the reference's analytic Ewald tensor;
+10. (2026-11-28, task 4 N2) the barostat's molecular scaling (rigid molecules,
+    centres of mass and K_com scaled) and the C-rescale step on a toy with a
+    known NPT distribution.
 
-The run prints 15 results; `md-output/test_selftest.txt` records 15/15 in
-93 s on the CPU backend. `--skip-mlip` skips the MLIP round trip. Exit code 0
+The run prints 20 results (8c added in N3); `md-output/test_selftest_n3.txt` records 20/20 in
+104 s beside a GPU run (19/19 in
+81 s in N2; 15/15 in 93 s before task 4). `--skip-mlip` skips the MLIP round trip. Exit code 0
 only if every check passes.
 
 ### 4.19 `main_scan.py` — the driver
@@ -635,7 +655,10 @@ restart write (§4.37). The full user-facing option reference is
 | `--restart-dir`, `--restart-every` | `<out without its extension>_restart`, 0 | restart input directory, written at the end (and every N steps); `none` disables (§4.21) |
 | `--no-drift-rebuild` | off | no drift trigger; the log reports pairs a stale list missed |
 | `--polarizable` | off | full induced-dipole force field |
-| `--ensemble auto\|nve\|nvt` | auto | auto = `mdrun.params`; NPT is refused |
+| `--ensemble auto\|nve\|nvt\|npt` | auto | auto = `mdrun.params`; npt = NHC + C-rescale, bulk runs (§4.41) |
+| `--pressure`, `--tau-p`, `--compressibility`, `--pcouple-every`, `--barostat-seed`, `--barostat-check` | Pfix or 1 atm, 1 ps, 4.5e-5 1/atm, 10, 1, off | the barostat (§4.41) |
+| `--pcouple isotropic\|semiisotropic\|anisotropic`, `--pcouple-fixed AXES` | isotropic, none (`mdrun.params` flags with auto) | coupled groups of box lengths, fixed axes (§4.42) |
+| `--pressure-every`, `--pressure-check`, `--dispersion-tail` | 0, off, auto | pressure output, atomic-pressure check, bulk tail correction (§4.40) |
 | `--tolpol`, `--scf-max-iter` | file, 50 | SCF tolerance on max\|Δμ\|². Without `--tolpol` the file value is tightened to 1e-12 with damped charges (`--cpm-rate` < 1), else to 1e-10 with the long-range dipole term |
 | `--scf-solver pcg\|jacobi` | pcg (jacobi with `--reference-parity`) | PCG: residual test, variational energy (§4.11) |
 | `--scf-guess predict\|cold` | predict with pcg, cold with jacobi | predict = extrapolate the last 3 steps |
@@ -650,7 +673,7 @@ restart write (§4.37). The full user-facing option reference is
 | `--mlip-python` | this Python | interpreter for the MLIP server |
 | `--charge`, `--spin` | Σq rounded, 1 | UMA omol |
 | `--electrode-lower`, `--electrode-upper`, `--electrode-geometry`, `--slab-height` | none, flat | fixed electrodes and the slab box (§4.23, §4.24) |
-| `--kspace auto\|explicit\|pme`, `--pme-spacing`, `--pme-order` | auto, 1.0 Å, 6 | auto = PME with electrodes (§4.25) |
+| `--kspace auto\|explicit\|pme`, `--pme-spacing`, `--pme-order` | auto, 1.0 Å, 6 | auto = PME (§4.25), in bulk too since 2026-11-29 (§4.47); explicit-k with `--reference-parity`, or without electrodes when `--kmax` is given |
 | `--cpm-dv`, `--cpm-psi-lower`, `--electrode-eta` | off, −ΔV/2, 1.979 Å⁻¹ | constant potential (§4.26, §4.27) |
 | `--cpm-ramp` | 0 ps | ramp Ψ from 0 over this time; logs W_psi and TE + W_psi (§4.28) |
 | `--cpm-rate` | 1 | electrode charge relaxation per step, q += r (q* − q); 1 = exact solve; r < 1 logs dV_el and W_q (§4.29) |
@@ -664,7 +687,8 @@ restart write (§4.37). The full user-facing option reference is
 | `--cpu`, `--out` | | |
 
 Log: NVE `step PE KE TE [scf_it] ms/step`; NVT
-`step PE KE TE T H_ext [scf_it] ms/step`.
+`step PE KE TE T H_ext [scf_it] ms/step`; NPT adds `V_A3 rho P_atm [H_npt]`
+before `ms/step` (§4.41).
 - `scf_it` (polarizable PFF runs) is the mean number of T·μ products per step
   over the print interval. A change in it explains steps in PE when tolpol is
   loose.
@@ -678,6 +702,837 @@ Log: NVE `step PE KE TE [scf_it] ms/step`; NVT
 - A summary line closes the run. With an
 MLIP the driver sets `XLA_PYTHON_CLIENT_PREALLOCATE=false` before JAX starts,
 so JAX does not reserve 75% of the GPU the MLIP server also uses.
+
+### 4.47 Smooth PME is the default k-space sum, bulk included (2026-11-29)
+At the user's "PME as default and make it still support explicit k", after §4.46.
+
+**What changed.**
+- `main_scan --kspace auto` (the default) now picks smooth PME (`--pme-spacing 1.0`,
+  `--pme-order 6`) in every run, bulk included. It picks the explicit-k sum only:
+  - with `--reference-parity`, which still refuses `--kspace pme`;
+  - in a run without electrodes when `--kmax` is given, since asking for k-limits means asking
+    for the explicit sum. With electrodes, `--kmax` is ignored as before.
+- `--kspace explicit` keeps the reference's sum with the `mdrun.params` kmax, unchanged.
+- In a bulk run with `auto`, the k-space log line names the way back:
+  `k-space: alpha 0.23, SPME grid 48x48x48 (...), order 6 (--kspace explicit: the reference's
+  explicit-k sum, kmax 7/7/7); 3D Ewald, tinfoil boundaries`.
+- The test helpers follow the driver: `tests/common.py: build_md(kspace='pme', pme_spacing=1.0,
+  pme_order=6)` (used by `check_restart` and `ensemble_check`), `trace_step --kspace` (default
+  pme), `profile_step --kspace` (default pme).
+- Electrode runs were already on PME and are unchanged.
+
+**Checks** (`md-output/pd_*.out`; scratch batch `pme_def.sh`):
+
+| Run | k-space in the log | Initial PE, kcal/mol |
+|---|---|---|
+| classical, defaults | PME 48³, order 6 | 3314.5213 (includes E_tail −105.0816) |
+| classical, `--kspace explicit` | explicit 7/7/7, 709 vectors | 3309.3696 |
+| classical, `--reference-parity` | explicit 7/7/7 | 3414.4507 (the reference's value, no tail) |
+| classical, `--kmax 9,9,9` | explicit 9/9/9, 1,535 vectors | 3314.2219 |
+| polarizable, tolpol 1e-8, defaults | PME | −3735.0505 (E_pol −7049.5723) |
+| polarizable, `--kspace explicit` | explicit 7/7/7 | −3735.6122 (E_pol −7044.9818) |
+
+- `--reference-parity --kspace pme` is still refused.
+- These ran without error with the new default:
+  - polarizable NPT;
+  - classical NVT with `--pressure-every 50`;
+  - the `md-input3` classical constant-potential cell (PME 36×36×216, as before, without the
+    bulk note).
+- `check_restart` (now on PME) reports ALL OK, and `profile_step` runs.
+- Selftest 21/21. Its k-space checks build their own explicit and PME passes, so they are
+  unaffected.
+- The input's kmax 7/7/7 is short of converged by 5.2 kcal/mol in the classical PE here and
+  4.6 kcal/mol in E_pol (11.1 on the equilibrated state, §4.46). 9/9/9 is within 0.3 of PME.
+
+**Docs** updated for the new default: README, electrostatics, md-engine (options, expected
+start), getting-started (expected log and initial energies), polarization (reference-parity
+table, `--dipole-lr`), constant-potential, testing-and-performance, and §1, §6, §7, §8 here.
+The getting-started and §8 initial energies were also stale since the bulk dispersion tail
+(§4.40). `GOMD_colab.ipynb` was not edited; its bulk cells now get PME through the default.
+
+### 4.46 Bulk k-space re-timed: PME against explicit k (2026-11-29)
+At the user's "Re-time PME vs explicit k". On 11-18 the two were about even in bulk (§4.25,
+§7), and the user kept explicit k as the bulk default on 11-19. Since §4.45, explicit k-space has
+been a third of the polarizable kernel time.
+
+**Accuracy** (new `gomd/tests/kspace_bulk.py`; the equilibrated 296 K restart
+`md-output/n1_pol_eq_restart`, box 46.957 Å, α 0.23 Å⁻¹; reference PME 0.5 Å / order 8 on 96³;
+induced dipoles converged to tolpol 1e-12 from a cold start, fp64 pair kernels; report
+`md-output/kspace_bulk_20261129.txt`):
+
+| Setting | E_recip | E_pol | k-space force rms / max | field rel. rms | dipoles rel. rms | total force rms / max |
+|---|---|---|---|---|---|---|
+| explicit 7/7/7 (709 vectors, the bulk default) | −8.0745 | +11.1486 | 0.0185 / 0.2006 | 2.5e-2 | 1.7e-3 | 0.0152 / 0.1443 |
+| explicit 9/9/9 (1,535) | −0.4486 | +0.5099 | 0.0011 / 0.0091 | 1.4e-3 | 1.1e-4 | 0.0013 / 0.0111 |
+| PME 1.0 Å, order 6 (48³) | −0.0009 | +0.0012 | < 5e-5 / 1e-4 | 5.9e-6 | 4.7e-7 | < 5e-5 / 1e-4 |
+| PME 1.0 Å, order 5 | +0.0040 | −0.0044 | < 5e-5 / 6e-4 | 4.7e-5 | 3.7e-6 | 1e-4 / 0.0011 |
+| PME 1.5 Å, order 6 (32³) | −0.0144 | +0.0214 | 1e-4 / 0.0010 | 7.8e-5 | 6.0e-6 | 1e-4 / 0.0009 |
+| PME 1.5 Å, order 8 (32³) | −0.0009 | +0.0014 | < 5e-5 / 1e-4 | 5.4e-6 | 4.2e-7 | < 5e-5 / 1e-4 |
+| PME 2.0 Å, order 8 (24³) | −0.0249 | +0.0267 | 1e-4 / 0.0011 | 9.2e-5 | 7.4e-6 | 1e-4 / 0.0013 |
+
+Energies are differences from the reference in kcal/mol, forces in kcal/mol/Å. "Total" is the
+k-space plus the induced force, so the error of the whole force. Scales: k-space force rms 0.80,
+induced 4.67, dipoles 0.0705 e Å.
+- kmax 7 cuts the sum where exp(−k²/4α²) ≈ 0.01. The total-force error is three times the
+  real-space cutoff error (≈ 0.005 kcal/mol/Å at 12 Å, §4.25). §4.42 saw the same truncation of
+  E_pol (9.9 kcal/mol) on another configuration.
+
+**Step time** (`main_scan`, defaults otherwise: mixed pair kernels, stride 32, command buffers;
+NVT from the restarts, two rounds alternated; ms/step):
+
+| k-space | classical | polarizable |
+|---|---|---|
+| explicit 7/7/7 | 5.1, 5.1 | 14.9, 15.0 |
+| PME 1.0 Å, order 6 | **3.6, 3.6** | **13.3, 13.2** |
+| PME 1.5 Å, order 6 | 3.5, 3.6 | 14.2, 12.9 |
+| PME 1.5 Å, order 8 | 3.7, 3.7 | 17.1, 14.8 |
+| PME 2.0 Å, order 8 | 3.7, 3.7 | 15.7, 14.2 |
+
+- PME 1.0 Å / order 6: −29 % classical, −11 % polarizable. The 20,000-step NVE runs agree:
+  13.16 ms/step against 14.88 for explicit k (§4.45's run).
+- The coarser grids at order 8 are as accurate as 1.0 Å / order 6 but not faster in the whole
+  step. Their first print interval ran at 21.7–21.9 ms/step: they are also noisier.
+- `trace_step` (new `--kspace`, `--pme-spacing`, `--pme-order`), polarizable, explicit against
+  PME 1.0 Å / order 6, the same clock state (SCF block 3.90 vs 3.91 ms):
+  - kernel time 20.65 → 16.44 ms per step;
+  - k-space for the charges 3.17 → 0.75 ms;
+  - induced forces 7.51 → 5.64 ms (their charge–dipole k-space part).
+
+  The PME 1.5 Å / order 8 trace ran in the faster clock state (every block at about 0.6× of the
+  others), so it is not comparable.
+
+**NVE drift**, 10 ps (kcal/mol/ps):
+
+| Run | explicit 7/7/7 | PME 1.0 Å, order 6 | PME 1.5 Å, order 8 |
+|---|---|---|---|
+| polarizable, 0.5 fs | +1.11 | +0.97 | +0.30 (sd 1.50) |
+| classical, 1 fs | −0.133 | | −0.109 |
+
+SCF products per step (2.34) and rebuilds are unchanged.
+
+**Default:** the user then chose PME as the default with explicit k still supported (§4.47).
+`--reference-parity` keeps explicit k. Logs in
+`md-output/` (`kt_*`, `trace_{pol,cls}_{explicit,pme}_*_20261129.txt`, `kt_check_20261129.log`).
+
+### 4.45 Speed-ups: fp32 polarization pair kernels with fp64 sums, strided pair order (2026-11-29)
+Items 3 and 4 of the speed-up list, at the user's "Yes, 3 and 4": fp32 polarization kernels with
+fp64 sums, and the last SCF product fused with the induced-force pass. Item 4 changed shape (below).
+
+**Why fp32 had not paid before.** The per-step compacted list is sorted by i: the ~306 partners of
+an atom sit side by side, so the 32 threads of a warp scatter-add into the same atom and the
+atomics serialize. Halving the bytes changes little while the scatter waits on itself.
+
+**1. Strided slot order** (`forces/neighbor_ondevice.py: compact_pairs(stride=)`, `PAIR_STRIDE =
+32`, `round_capacity`; `make_md_step(pair_stride=)`; `main_scan --pair-stride`, default 32, 1 with
+`--reference-parity`).
+- List position p goes to slot (p mod S)·32 + p div S, S = capacity/32, so a warp holds pairs of
+  32 different atoms. The capacity is rounded up to a multiple of 32.
+- The same pairs in a different order: only the rounding of the sums changes. Every pair kernel
+  (classical and polarization) uses it.
+
+**2. Mixed-precision polarization pair kernels** (`forces/polarization_full.py`,
+`precision='fp64'|'mixed'`; `main_scan --pol-precision`, default `mixed`, `fp64` with
+`--reference-parity`; the CPM `pol_parts` follow it, the pressure's virial stays fp64).
+- `geometry_mixed`, once per step: d = x_j − x_i from the fp64 minimum image, cast to fp32. Then
+  in fp32: the Thole λ3, λ5 and their derivatives, the taper, the SCF factors (`tfact`,
+  `three_zf_l5`), the real-space field factor e6 = erfc(αr)/r³ + (2α/√π) e^{−α²r²}/r² (exact
+  fp32 erfc instead of the reference tables) and four induced-force coefficients. The dipole_lr
+  extras are shared with the fp64 path (`_geometry_lr`).
+- The field, every T·μ product (`town_mixed`, passed to the PCG and Jacobi solvers as `town_fn`)
+  and the induced-force pass gather fp32 copies of q and μ, work in fp32 and scatter-add into
+  fp64 per-site arrays. PCG vectors, dot products, the energy, k-space and the corrections stay
+  fp64.
+- Pitfall: the np.float64 constants in `_erf_kernels` promote fp32 arrays, so the stored factors
+  are cast with `.astype(f32)`.
+- fp32 x_j − x_i (instead of fp64 differences) made the geometry 5× less accurate, so it is not
+  used.
+
+**3. Item 4: the literal fusion is not worth doing; the force pass reads precomputed
+coefficients instead.** The induced forces need the final dipoles, which exist only after the
+last product's PCG reduction. A fused pass would have to run speculatively on x + a·p and fix it
+up bilinearly, which moves about as many bytes through the scatter as the pass it saves. What
+the geometry pass now hands the force pass, with p_i = μ_i·d, p_j = μ_j·d, m = μ_i·μ_j:
+
+  f_i = [A p_i p_j + B m + C (q_i p_j − q_j p_i)] d − (e6 q_i + D p_i) μ_j + (e6 q_j − D p_j) μ_i,
+  f_j = −f_i,
+
+with A = 15 r⁻⁷ τ λ5 − 3 r⁻⁶ (τ′ λ5 + τ dλ5), B = −3 r⁻⁵ τ λ3 + r⁻⁴ (τ′ λ3 + τ dλ3),
+C = r⁻² (3 ee1 + ee3), D = 3 r⁻⁵ τ λ5, where ee1 = erfc(αr) r⁻³, ee2 = (2α/√π) e^{−α²r²} r⁻²,
+ee3 = ee2 (3 + 2α² r²). The pass is then a handful of fp32 multiply-adds per pair.
+
+**Kernel times** (`gomd/tests/bench_pol_mixed.py --profile`, `md-input`, RTX 5070, ms per call,
+minimum of three interleaved rounds):
+
+| Kernel | fp64, list order | fp64, strided | fp32 math, strided, fp32 sums | fp32 math, strided, fp64 sums (default) |
+|---|---|---|---|---|
+| geometry | 1.25 | 1.31 | 0.86 (with the force coefficients) | 0.86 |
+| real-space field | 2.52 | 1.97 | 0.57 | 0.67 |
+| one T·μ product | 2.02 | 1.40 | 0.90 | 0.96 |
+| induced forces | 4.63 | 3.26 | 1.89 | 1.61 |
+
+fp32 math in list order: field 1.04, T·μ 1.40, forces 2.69 (fp32 sums) or 1.85 (fp64 sums).
+fp64 sums cost almost nothing and are kept.
+
+**Accuracy against fp64.**
+- Term by term (bench): field 3.3e-6 max / 3.4e-7 rms relative, T·μ 7e-7 / 2e-7, induced forces
+  3.7e-7 / 2.8e-7; E_pol at fixed μ 5e-6 kcal/mol.
+- Self-test check 6b (new, so 21 checks): stride 1 and 32 give the same 2,669,118 pairs; `compute`
+  mixed vs fp64 at tolpol 1e-12 with lone-pair damping: forces 9.5e-7 and dipoles 3.7e-7 of their
+  largest value, E_pol 8.1e-6 kcal/mol of −6,501.83.
+- NVE drift, 10 ps on `md-input` (fp64 runs from the same afternoon, §4.44 item 2):
+
+  | Run | fp64, list order | Default |
+  |---|---|---|
+  | polarizable, 0.5 fs | +1.13 | +1.11 kcal/mol/ps |
+  | polarizable, 1 fs | +1.60 | +1.57 |
+  | classical, 1 fs | −0.131 | −0.133 |
+  | md-input3 polarizable at 2 V, long-range dipoles, 1 ps | +0.184 | +0.183 |
+
+  SCF products per step and rebuilds are unchanged (2.34, 2.45, 3.00; 1,139 vs 1,140 rebuilds).
+
+**Step time** (`main_scan`, NVT, every variant twice, alternated, command buffers on):
+
+| Run | fp64, list order | Default | Change |
+|---|---|---|---|
+| md-input polarizable | 22.9, 22.9 | 16.8, 15.5 | −30 % |
+| ... strided only (`--pol-precision fp64`) | | 20.3, 20.4 | −11 % |
+| ... mixed only (`--pair-stride 1`) | | 19.9, 18.1 | −17 % |
+| polarizable NPT with PME | 23.9, 23.8 | 15.6, 17.4 | −30 % |
+| md-input3 polarizable at 2 V, long-range dipoles | 92.0, 92.1 | 68.4, 68.4 | −26 % |
+| md-input classical (stride only) | 5.5, 5.5 | 5.1, 5.1 | −7 % |
+| md-input3 classical at 2 V (stride only) | 16.5, 16.9 | 16.5, 16.6 | 0 |
+
+- md-input3 at production settings with the long-range term: 38.0 h per ns, from 52.7.
+- `trace_step` (back to back, the laptop in its slower clock state): polarizable kernel time 34.7 →
+  21.6 ms per step. The real-space induced-force work fell from about 9.1 to 3.7 ms; explicit
+  k-space (3.2 ms for the charges, 3.8 ms of charge–dipole k-space products inside the induced
+  forces) is now a third of the step.
+- Against OpenMM on the same GPU ([head-to-head](docs/testing-and-performance.md#gomd-against-openmm-on-the-same-gpu)): classical 4.4× (was 5.6×), polarizable 2.6–2.8×
+  against its induced-dipole run (was 4.0–4.3×), EDL with the long-range term 7.3× (was 9.9×).
+
+New tools: `gomd/tests/bench_pol_mixed.py` (variants, accuracy, kernel times),
+`gomd/tests/kernel_prof.py` (profiler kernel times in interleaved rounds; a single pair-kernel
+call's wall time is mostly ~1 ms of Python dispatch). `trace_step` and `tests/common.py` take the
+precision and the stride. Logs in `md-output/` (`mx_*`, `trace_{pol,cls}_{fp64,mixed}_s{1,32}_20261129.txt`,
+`mx_check_20261129.log`).
+
+### 4.44 Speed-ups: XLA command buffers, 1 fs on md-input, GPU neighbor list for MACE (2026-11-29)
+The first three items of the speed-up list. The user chose 1 and 2 first ("easy to implement"),
+then the GPU neighbor list.
+
+**1. XLA command buffers by default.**
+- New `gomd/xla_flags.py` adds
+  `--xla_gpu_enable_command_buffer=FUSION,CUBLAS,CUBLASLT,CUSTOM_CALL,CUDNN,CONDITIONAL,WHILE --xla_gpu_graph_min_graph_size=1`
+  to `XLA_FLAGS` before JAX starts.
+- `main_scan --xla-command-buffers auto|on|off`: `auto` turns it on for jaxlib ≥ 0.12 (the tested
+  version), because an older XLA aborts on flag values it does not know. A command-buffer flag
+  already in `XLA_FLAGS` wins. The log's second line says which applies.
+- `trace_step --command-buffers` now profiles these flags.
+- Check over every mode, off and on alternated, two rounds. All runs end in the same state within
+  the GPU's own spread (two "off" runs differ by as much as "off" and "on").
+
+  | Mode | ms/step, off → on |
+  |---|---|
+  | classical NVT | 5.9 → 5.45 (−8 %) |
+  | classical NPT | 7.25 → 6.8 (−6 %) |
+  | polarizable NVT | 24.1 → 23.15 (−4 %) |
+  | polarizable NPT with PME | 24.8 → 23.9 (−4 %) |
+  | md-input3 classical at constant potential | 16.9 → 16.6 (−2 %) |
+  | md-input3 polarizable with long-range dipoles | 92.5 → 91.95 (−0.6 %) |
+
+**2. 1 fs on md-input.** Every real bond is rigid (7,008 SHAKE constraints).
+- Pairs of runs from the same 296 K restarts, 0.5 vs 1 fs:
+
+  | | 0.5 fs | 1 fs |
+  |---|---|---|
+  | classical NVE 20 ps, TE drift (kcal/mol/ps) | −0.050 | −0.131 |
+  | polarizable NVE 10 ps, tolpol 1e-8, TE drift (kcal/mol/ps) | +1.13 | +1.60 |
+  | SCF products per step | 2.34 | 2.45 |
+
+- Neighbor lists: no pairs missed at either step; the peak drift before a rebuild is 0.56 vs
+  0.53 Å.
+- NVT means agree within error:
+  - classical ⟨P⟩ −161 vs −175 ± 15 atm;
+  - polarizable ⟨P⟩ −118 vs −136 ± 60 atm;
+  - polarizable ⟨PE⟩ over 10–20 ps −8,415 vs −8,398 ± 25 kcal/mol. The PE was still falling at
+    either step, about 280 kcal/mol in 20 ps, because the restart had only 5 ps under the
+    polarizable model.
+- Cost per simulated ps halves: classical 10.8 → 5.9 s, polarizable 46 → 23.6 s.
+- `main_scan` now warns when dt > 0.5 fs and any moving real bond is unconstrained. md-input3 at
+  1 fs: 11,280 flexible bonds, 6,400 of them to H. md-input stays silent.
+- The input's 0.5 fs is left as it is: 1 fs is `--dt 1.0`, or the user's edit to `mdrun.params`.
+
+**3. GPU neighbor list for MACE.**
+- `gomd/mlip/server.py: gpu_neighborhood` is a brute-force fp64 list over row chunks (4 M pairs
+  for the cluster), in mace's convention (sender, receiver, shift).
+- It handles clusters, and orthorhombic boxes with every length ≥ 2 r_max (minimum image). Any
+  other cell falls back to mace's CPU list.
+- It is the default on CUDA; `+cpunl` selects mace's list.
+- `check_mace_routes`:
+  - the same edge sets as mace (104,694 on the cluster; 164,760 on 2,000 random points in a
+    periodic 28 Å box, also with 50 points shifted a box length out);
+  - default vs `+cpunl`: forces within 1.6e-14 of their rms in fp64;
+  - the fp64 FD check is unchanged.
+- Timing (2,002-atom cluster, ms/step, alternated):
+
+  | Model | GPU list | CPU list | OpenMM-ML |
+  |---|---|---|---|
+  | MPA-0 medium | 74.8, 77.0 | 87.5, 87.5 | 87.2, 89.7 |
+  | OMAT-0 small | 60.0, 62.8 | — | 73.4, 73.5 |
+
+- So GOMD is now 13–18 % faster than OpenMM-ML 1.7 with the same model, which builds its list on
+  the CPU every step.
+
+Selftest 20/20 after all three. Logs in `md-output/` (`cb_*`, `dt_*`, `nl_*`, and the batch logs
+`bench_*_20261129.log`).
+
+### 4.43 MACE backend and the MLIP comparison with OpenMM-ML (2026-11-29)
+This adds the MLIP rows of the OpenMM head-to-head ([docs/testing-and-performance.md](docs/testing-and-performance.md#gomd-against-openmm-on-the-same-gpu)),
+at the user's "Yes, install". UMA needs a Hugging Face login, which WSL lacks, so the local MLIP is
+MACE, whose weights are public.
+
+**Environment.** A new WSL env, `mlip`:
+- conda-forge PyTorch 2.12.1 (CUDA 12.9, with sm_120), OpenMM 8.5.2, openmm-torch 1.5.1 and
+  openmm-ml 1.7;
+- pip mace-torch 0.3.17 and cuEquivariance 0.14;
+- OpenMM 8.6.1 is not possible there: its openmm-torch builds require CUDA 13, beyond driver
+  577.03.
+
+**Backend (`gomd/mlip/server.py`, `MACEBackend`).**
+- Models: `mp:<name>`, `off:<size>`, `omol:<name>`, or a `.model` path.
+- The raw model is cast to the run's dtype and, with `cueq`, converted by mace's
+  `convert_e3nn_cueq`.
+- Each call:
+  1. builds mace's CPU neighbor list (`get_neighborhood`);
+  2. fills a prepared input dict (one-hot node attributes, ptr/batch, pbc, cell, total
+     charge and spin);
+  3. calls `model(d, compute_force=True)`.
+- This is OpenMM-ML 1.7's own path (`PythonForce` → `_computeMACE`), so the two codes run the
+  same work.
+- `+ase` in the settings selects mace's `MACECalculator` instead. It rebuilds `AtomicData` and a
+  `Batch` on every call: 95.5 ms/step against 90.3–93.2 direct.
+- The `eval` reply now carries the backend's own time (`ms`); `mlip_md` reports the model's share
+  of the MD steps.
+
+**Validation (2,002-atom cluster, RTX 5070 Laptop).**
+- Forces = −∇E in `cueq-fp64`: max abs diff 4.2e-4 / 5.4e-4 kcal/mol/Å (4-point, 0.01 Å).
+- Direct = ASE route (`gomd/tests/check_mace_routes.py`): 1e-12 in energy, 1.3e-8 of the rms
+  force. My first tolerance, 1e-8, was a guess; it is now 1e-6.
+- GOMD and OpenMM-ML with the same saved model: initial energies within fp32 rounding, equal rms
+  forces.
+- NVE fp32 for 150 fs: TE sd 0.16 kcal/mol.
+- Selftest 20/20.
+
+**Results** (ms/step, fp32 with cuEquivariance, 0.5 fs, alternated):
+
+| Model | GOMD | OpenMM-ML |
+|---|---|---|
+| MPA-0 medium | 90.3, 93.2 | 87.6, 92.8 |
+| OMAT-0 small | 75.5–79.2 | 74.4–74.7 |
+
+- GOMD spends 0.6–0.7 ms per step outside the model; expandable segments make no difference.
+- With an MLIP the engines are at parity. GOMD's 4–20× gap to OpenMM is in its own force-field
+  kernels, not in the MLIP path.
+
+**Memory, and two crashes.**
+- MACE needs cuEquivariance to fit the cluster in 8 GB (e3nn alone runs out of memory).
+- MACE-OMOL-0 extra-large (1024x0e+1024x1o+1024x2e, 52 M parameters) was not run.
+- On the 7,400-atom box MPA-0 medium needs 8.2 GiB. Under WSL ordinary allocations spill into
+  shared memory; expandable ones fail cleanly.
+- Two OpenMM-ML runs on that box each crashed the laptop within a minute: bugcheck 0x20001,
+  HYPERVISOR_ERROR, 11:01 and 13:45. I first took the first crash for Windows updates.
+- Since then:
+  - laptop MLIP work uses only the cluster (the user's instruction);
+  - the server keeps `expandable_segments:True` under WSL as well;
+  - the benchmark scripts cap PyTorch at `--mem-fraction` 0.85.
+
+**Levers.**
+- A GPU neighbor list: done the same day (§4.44), saving 10.5–12.7 ms per step.
+- Not done: CUDA graphs or `torch.compile` of the model.
+
+### 4.42 Virial and NPT, N3: coupled groups of box lengths, PME in NPT (2026-11-28)
+N3, at the user's "Yes, start N3": semi-isotropic and anisotropic coupling of
+the orthorhombic box, fixed axes, and the bulk PME pass with a changing box.
+The MTK barostat, the plan's other option, was not asked for and is not built.
+- **Groups of axes** (`barostat.coupling_groups`, `make_crescale(coupling=,
+  fixed=)`). The free axes split into groups that scale together:
+  - isotropic: one group of the free axes;
+  - semiisotropic: {x, y} and {z};
+  - anisotropic: one group per free axis;
+  - `--pcouple-fixed` removes axes from every group.
+- **The equation per group.** With one hydrostatic P0 and ε_a = ln L_a, holding
+  the scaled centre-of-mass coordinates and momenta fixed, the target density
+  in the free ε's is ∝ V exp(−β(H + P0 V)): the flat measure on the lengths.
+  - Its gradient along ε_a is βV(P0 − P_aa) − 1.
+  - For a group g of n_g axes scaled together, ε_g = Σ_g ε_a, the Itô
+    Fokker–Planck condition with D_g = n_g kT β_T/(3Vτ_p) gives
+      dε_g = −(n_g β_T/3τ_p)(P0 − P_g) dt + sqrt(2 n_g kT β_T/(3Vτ_p)) dW_g,
+    P_g the mean of P_aa over the group. The ∂D_g/∂ε_g = −D_g term cancels the
+    −1, as in N2.
+  - n_g = 3 is Eq. 5. {x, y} and {z} are the paper's semi-isotropic Eqs. 9a and
+    9b with γ0 = 0.
+  - Different P0 per axis would make Σ P0_a V dε_a inexact (not a state
+    function), so they are not offered.
+- **Virial along the groups.** `virial(..., dirs=G)` returns the virial along
+  each row of G, Σ_a G_ga W_aa, with one forward-mode tangent per row.
+  - The isotropic case is the N2 trace.
+  - A pressure-output step uses the diagonal and projects it.
+- **Step.** The scan's barostat state is now per group (`dlt` (G,)) and per axis
+  (`alpha`, `nbs` (3,)).
+  - Each axis of group g scales by exp(dε_g/n_g); `virial['scale']` takes a
+    per-axis α.
+  - H_npt's trapezoid is −Σ_g (W_g,before + W_g,after) dε_g/(2 n_g).
+  - The neighbor trigger uses the smallest per-axis α_cum: the most compressed
+    axis bounds every pair.
+  - The noise is a scalar draw for one group, as in N2 (the isotropic path is
+    unchanged: the smoke run matches the N2 one to GPU noise), and a (G,) draw
+    otherwise.
+- **PME with a changing box** (`forces/pme.py`). `tables(x, q, box=b)` computes
+  the box-dependent factors from b: u = K x / L, the gradient factors K/L, the
+  influence function C(m) on the grid, and V. The grid sizes K and the B-spline
+  moduli stay.
+  - The factors travel in rt, so energy, force and qmu_grad follow the box.
+  - The pieces the constant-potential code uses (stencil, potential_grid)
+    default to the built-in box.
+  - The virial differentiates the PME energy itself (forward mode through the
+    B-spline weights, the scatter, the FFT and C(m)). The PME refusals in the
+    virial, the step and the driver are lifted for bulk (slab PME stays
+    refused).
+  - `--dipole-lr on` stays refused: the virial's fixed-dipole energy has no
+    long-range dipole term.
+- **Driver.**
+  - `--pcouple isotropic|semiisotropic|anisotropic` and `--pcouple-fixed AXES`.
+  - `--ensemble auto` with NPT in `mdrun.params`: the axes with rescaling flag F
+    are fixed. The Pfix values of the free axes must agree, or `--pressure` is
+    given.
+  - `<out>_npt.csv` adds `P_<group>_atm` columns when there are several groups;
+    box lengths are written to 8 decimals.
+  - The run stops if a box length falls below 2 r_list: a liquid's shape is free
+    under these modes.
+  - The closing lines report each group's pressure and the box shape.
+- **Tools.** `check_npt_run --pcouple ... --pcouple-fixed ...` recovers each
+  group's noise from the box lengths. `npt_stats` prints the group pressures
+  and the box lengths.
+
+**Checks:**
+- `check_barostat`, all pass:
+  - **2b**, the group toy: each group's length samples its exact distribution
+    (isotropic ⟨L⟩ 2.03348 ± 0.00113 against 2.03306; semi-isotropic xy and z;
+    anisotropic x, y, z; isotropic with z fixed, the fixed axis exact).
+  - **2c**, per-axis scaling: exact to 7e-15 Å.
+  - **4**, PME at a traced box equals a pass built for that box: energy exact,
+    force 7e-16. The PME molecular virial equals central differences of the
+    classical PME energy to 5e-10 of its largest term.
+- Self-test check 8c added: 20/20.
+- `mdrun.params` auto with z's rescaling flag F ran isotropic over x y with z
+  held at 46.135 Å.
+
+**Classical `md-input`, 1 atm, 296.15 K**, from the end of the N2 strong run
+(τ_p 1 ps, β_T 1.3e-4/atm, `--barostat-check`, 100 ps each, statistics after
+10 ps):
+
+| | semi-isotropic | anisotropic | isotropic, PME |
+|---|---|---|---|
+| ⟨P_g⟩, atm | xy +13.2 ± 10.2, z +6.8 ± 13.9 | x +1.9 ± 15.1, y +11.4 ± 15.8, z −7.8 ± 16.5 | +9.7 ± 7.1 |
+| ⟨V⟩, density | 97,367 ± 123 Å³, 1.2508 | 97,118 ± 236 Å³, 1.2540 | 97,529 ± 136 Å³, 1.2487 |
+| β_T from ⟨δV²⟩ | 1.52e-4 /atm (28 independent samples) | 2.44e-4 /atm (14) | 1.31e-4 /atm (30) |
+| box shape | Lx/Lz 1.000 → 1.032 | Lx/Lz → 0.895, Ly/Lz → 0.939; 43.5 × 45.6 × 48.6 Å at the end | cubic |
+| H_npt slope | −0.035 kcal/mol/ps | −0.041 | −0.043 |
+| `check_npt_run` | noise to 1e-6; xy z −1.2, z z −0.6 | noise to 8e-7; x, y, z z −1.2, −0.6, +1.4 | noise to 1.8e-6 |
+
+- The volumes agree with the isotropic runs (97,370 ± 103 and 97,676 ± 131),
+  and with the NVT dP/dV volume at 1 atm (97,677).
+- The compressibilities agree with dP/dV's 1.28e-4 ± 0.10e-4 within their
+  errors, which with 14–30 independent samples are about ±25–40 % (the block
+  errors printed are smaller than that).
+- The anisotropic run is also not stationary in shape: its box drifted by 10 %
+  in Lx/Lz over 100 ps, a liquid's free random walk.
+- H_npt is as flat as in the isotropic runs.
+
+**PME against the explicit-k sum.**
+- On one classical configuration the PME and explicit-k (kmax 7/7/7) virials
+  differ by 17 kcal/mol, 11 atm. On one polarizable configuration
+  (`n2_pol_restart`) the pressure is +13.9 (PME) against +8.3 atm (kmax 7).
+- The explicit sum at kmax 14 gives PME's energy (−8963.3622 against −8963.3618
+  kcal/mol). kmax 7 truncates E_pol by 9.9 kcal/mol (−10965.71 against
+  −10975.58). The explicit-k pressure at kmax 14 and 20 did not complete; not
+  investigated.
+
+**Polarizable `md-input`, PME, 30 ps** (from the end of the N2 polarizable run,
+tolpol 1e-8):
+- ρ 1.2765 g/cm³ after 5 ps (7 independent samples), β_T 9.2e-5/atm.
+- H_npt +0.62 kcal/mol/ps, the tolpol drift.
+- Noise recovered to 1.8e-6; 2.38 SCF products per step.
+- The density is 1.1 % above N2's explicit-k figure (1.2621). That is mostly
+  not PME:
+  - N2's run had not levelled off. Its 5 ps block volumes fell from about 96,800
+    to 95,900 Å³ over 15–60 ps.
+  - PME's pressure on the same configuration is only 5.6 atm higher, which
+    would lower the density, not raise it.
+  - **The polarizable NPT density is not converged after 60–90 ps.** Its slow
+    relaxation needs a longer run; the N2 figure is an upper bound on the
+    volume.
+
+**Cost** (alternated runs, 4,000 classical or 2,000 polarizable steps,
+`n2_cls_strong_restart` / `n2_pol_restart`; the GPU was in a slower clock state
+than for §4.41):
+
+| ms/step | classical | polarizable (tolpol 1e-8) |
+|---|---|---|
+| NVT, explicit-k | 6.65 | 25.4 |
+| NVT, PME | 6.6 | 23.85 |
+| NPT isotropic, explicit-k | 7.3 (+10 %) | 27.2 (+7 %) |
+| NPT semi-isotropic | 7.6 (+14 %) | — |
+| NPT anisotropic | 7.85 (+18 %) | — |
+| NPT isotropic, PME | 6.95 (+5 % over NVT PME) | 25.05 (+5 %) |
+
+- One more forward-mode tangent per group of axes costs about 0.3 ms
+  (classical).
+- On `md-input` the PME pass is as fast as the explicit-k sum (classical) and
+  6 % faster polarizable.
+
+### 4.41 Virial and NPT, N2: the C-rescale barostat, `--ensemble npt` (2026-11-28)
+N2 adds NPT for bulk runs: the Nose–Hoover chain plus isotropic stochastic cell
+rescaling (Bernetti & Bussi, J. Chem. Phys. 153, 114107 (2020); the user's
+choice, 2026-11-27), driven by the molecular pressure of N1. EDL runs stay NVT.
+- **The equation** (paper Eq. 5, Itô, ε = ln V):
+  dε = −(β_T/τ_p)(P0 − P_int) dt + sqrt(2 kT β_T / (V τ_p)) dW.
+  - P_int = (tr K_com + tr W_mol)/(3V) + P_tail, with the instantaneous
+    centre-of-mass kinetic energy.
+  - The paper's V form has a +kT/V term in the drift. The Itô change of
+    variable to ε cancels it (checked by deriving the Fokker–Planck stationary
+    density, and in the paper), so Eq. 5 has none. The toy test below fails if
+    it is put back.
+- **The move.** `virial.make_virial(...)['scale']`: every centre of mass moves to
+  α = exp(dε/3) times its position, taken in each site's periodic image as the
+  virial's strain. The sites keep their offsets and the box becomes α box. The
+  centre-of-mass velocities are divided by α; relative velocities are kept.
+  - So the bonds, the lone-pair offsets and the SHAKE velocity conditions do
+    not change, and no re-constraining is needed.
+  - With the scaled centre-of-mass coordinates and momenta held fixed, the
+    Jacobians V^N and V^−N cancel. The stationary distribution is then
+    exp(−β(H + P0V)) dV.
+- **Discretization (new `gomd/barostat.py`):** the paper's Euler scheme, with
+  the move inside the step.
+  - Every N_P steps (`--pcouple-every`, default 10), at the end of step n, the
+    trace virial (one forward-mode tangent) gives P_int, and dε is one
+    Euler–Maruyama step over h = N_P dt.
+  - The move is applied in step n + 1 after the drift and before the force, so
+    the kicks never use forces of unscaled positions. In the paper's Euler
+    variant the next kick keeps the old forces. The one-step lag of P_int is the
+    same as in a leap-frog code.
+  - Coupling steps are counted from t = 0 of the run clock. The noise is
+    `fold_in(PRNGKey(seed), absolute step)`, so restart segments continue one
+    schedule and one sequence. A move drawn at the last step of a run is
+    dropped.
+  - Restarts now write `Time =` to 6 decimals: 3 decimals lose half steps at
+    0.5 fs, and with them the absolute step.
+- **Neighbor list.** At every move the list's build positions are scaled
+  affinely with the box, so minimum-image pair vectors of the old list scale
+  exactly by α. A pair outside r_list at the build is then at least
+  α_cum r_list − 2 d_max apart, d_max being the largest site displacement from
+  the scaled build positions.
+  - The drift trigger (0.49 Å) is therefore lowered by (1 − α_cum) r_list / 2
+    under compression, and the list is rebuilt when that reaches zero.
+  - α_cum is the product of the moves since the last build, in
+    `carry['baro']['nbs']`.
+  - Without the term, a compression to 0.908 linear left 149,361 pairs inside
+    r_c missing; with it, none (`check_barostat` 3).
+  - In production at 1 atm the rebuild rate is the same as in NVT (about 11 per
+    200 steps on `md-input`).
+- **Conserved quantity** (`--barostat-check`): H_npt = H_ext + P0 V − Q.
+  - Q sums each move's input: the exact change of the centre-of-mass kinetic
+    energy, the exact change of E_tail, P0 ΔV, and the rest of ΔU from the
+    trapezoid rule −(tr W_before + tr W_after) dε/6.
+  - tr W_after is evaluated at the end of the step that applied the move: the
+    scaled positions with their converged dipoles. That is the check's second
+    virial per move.
+  - tr W_before is one step older than the positions it stands for, which
+    adds a small random error.
+  - A first-order ΔU (tr W_before alone) would drift by about
+    (K∞/K_T) kT / τ_p: roughly 1–2 kcal/mol/ps here. So it is not offered.
+- **Driver.**
+  - `--ensemble npt` uses the NVT thermostat setup and turns on `--dynamic-box`.
+  - `--ensemble auto` with NPT in `mdrun.params` runs at Pfix when the three
+    values are equal and all axes may rescale; OmegaW is not used.
+  - Refused: electrodes ("EDL runs stay NVT"), an MLIP (fixed cell in the
+    server), `--kspace pme` (lifted in N3, §4.42), `--dipole-lr on`,
+    `--reference-parity`, `--no-drift-rebuild`.
+  - Log columns `V_A3 rho P_atm [H_npt]`; `<out>_npt.csv` at every move; closing
+    `# NPT`, volume-fluctuation and `# H_npt` lines.
+  - The restart and every DCD frame carry the current box. The pressure CSV
+    takes each sample's own volume.
+  - Loader: `ensemble` exposes `Pfix`, `box_rescale`, `OmegaW` and `flag4`.
+- **New tool** `gomd/tools/npt_stats.py`: ⟨P⟩, ⟨V⟩ and density with block
+  errors, the volume's integrated autocorrelation time, β_T = ⟨δV²⟩/(kT⟨V⟩)
+  with a block error, and the slopes of H_ext and H_npt from the logs.
+
+**Checks** (RTX 5070 laptop; files in `md-output/`):
+
+| Check | Result |
+|---|---|
+| Self-test (check 10 added) | 19/19 in 81 s on the CPU (`test_selftest_n2.txt`) |
+| `check_barostat` 1: molecular scaling at α = 0.99 and 1.01 | offsets, centres of mass and re-placed lone pairs to 7e-15 Å; internal velocities 1e-16; K_com × α² and momentum × α to 2e-16 |
+| `check_barostat` 2: Eq. 5 on a Gaussian toy, 2,000 walkers | three (τ_p, β_T) pairs: mean z −0.8, −0.9, −0.9; variance z +1.0, +1.9, +1.6. Control with a kT/V term in the drift: z +34 |
+| `check_barostat` 3: forced compression to 0.908 linear | compression term on: 2 drift rebuilds, 0 pairs missed. Off: 149,361 missed at the step-50 rebuild |
+| Restart round trip (1,005 + 995 steps against 2,000) | B starts at A's V and PE exactly. V tracks the uninterrupted run to < 0.001 Å³ for 200 steps and 0.09 Å³ after 1,000; the first moves agree to 1e-4 Å³ and 0.01 atm. Constant offsets: ΔH_ext 0.22 kcal/mol (the first kick after a restart has no SHAKE part, §4.21) and ΔH_npt 1.23 (its tally Q restarts with the run) |
+| `check_npt_run` on both long classical runs | every move's noise number recovered from the CSV equals the generator's to 2e-6; the recovered numbers have mean z −1.6 and +0.7, variance 1.0007 and 1.011 |
+
+**Classical `md-input` NPT at 1 atm and 296.15 K**, from the 30 ps NVT state
+of §4.40 (V 103,535.6 Å³, density 1.1762 g/cm³, P −175 atm in NVT):
+- The box shrinks by 6 % and levels off after about 25 ps at the weak coupling.
+  The input box is in tension at 296 K (`coords.inp` holds a 504 K state).
+- The secant compressibility over that range (3.4e-4/atm) is well above the
+  local one below. The P(V) curve flattens under tension.
+
+| | weak coupling | strong coupling | NVT at V(1 ∓ 2 %) |
+|---|---|---|---|
+| τ_p, β_T given | 0.5 ps, 4.5e-5/atm | 1 ps, 3.6e-4/atm (β_T/τ_p × 4) | — |
+| start, length used | input state; 230 of 250 ps | end of the weak run; 145 of 150 ps | end of the weak run ± 2 % in V; 25 of 30 ps each |
+| ⟨P_int⟩ (target 1 atm) | +11.2 ± 6.3 atm | −1.2 ± 4.0 atm | +223.0 ± 20.6 and −89.1 ± 12.3 atm |
+| ⟨V⟩, density | 97,370 ± 103 Å³, 1.2507 g/cm³ | 97,676 ± 131 Å³, 1.2468 g/cm³ | 97,677 Å³ at 1 atm from the slope |
+| β_T | ⟨δV²⟩/(kT⟨V⟩) = 1.21e-4 ± 0.16e-4/atm | 1.31e-4 ± 0.25e-4/atm | −(ΔV/V)/ΔP = 1.28e-4 ± 0.10e-4/atm |
+| τ_int of V | 3.1 ps (37 independent samples) | 2.0 ps (37) | — |
+| H_npt slope | −0.039 kcal/mol/ps | −0.029 kcal/mol/ps | NVT H_ext: −0.05 (§4.40) |
+
+- The compressibility from the NPT volume fluctuations agrees between the two
+  couplings, and with the response dP/dV of plain NVT runs. That is the test that
+  the barostat samples the right volume distribution, not only the right mean.
+- The volume of the strong run equals the NVT slope's volume at 1 atm.
+- **⟨P_int⟩ = P0 holds by construction in a stationary run.** Summed over the
+  moves, Δε_total = (β_T h/τ_p) Σ (P_k − P0) + Σ σ_k R_k. So ⟨P_int⟩ − P0 is the
+  net volume change plus the noise sum, and the noise sum's 1σ is its honest
+  error (`check_npt_run`).
+  - In the weak run the +10.2 atm offset is a −1.6σ noise sum: +10.34 of the
+    +10.23 atm.
+  - The test is then that the pressure is right (N1) and that V is distributed
+    right (the table).
+- Stronger coupling shortens the volume correlation time from 3.1 to 2.0 ps,
+  not by 8×. The rest is the liquid's own slow volume relaxation, which no
+  barostat setting shortens.
+- H_npt drifts as little as H_ext in NVT; the barostat's bookkeeping closes.
+  H_ext itself wanders (+0.27 kcal/mol/ps in the strong run).
+- The neighbor list rebuilds at the same rate as in NVT (about 58 per 1,000
+  steps), and no run missed a pair.
+
+**Polarizable `md-input` NPT** (PCG, tolpol 1e-8; τ_p 1 ps, β_T 3.6e-4/atm,
+`--barostat-check`), 60 ps from the 30 ps polarizable NVT state of §4.40 (P −136
+atm in NVT; −292 atm at the start):
+- The box shrinks as the classical one did.
+- Over the last 50 ps:
+  - ⟨P_int⟩ −0.1 ± 6.8 atm;
+  - ⟨V⟩ 96,492 ± 143 Å³, density 1.2621 ± 0.0019 g/cm³, not converged: the
+    volume was still falling (N3 continued it to about 1.276, §4.42) (classical 1.247–1.251:
+    the induced dipoles add cohesion);
+  - β_T = ⟨δV²⟩/(kT⟨V⟩) = 1.17e-4/atm, from only 13 independent samples, so
+    about ±40 %;
+  - τ_int of V 1.9 ps.
+- H_npt drifts +0.68 kcal/mol/ps. That is the polarizable drift at tolpol
+  1e-8: H_ext of the 20 ps polarizable NVT run that produced the start state
+  drifted +0.76 kcal/mol/ps (§4.40).
+- `check_npt_run`: the noise is recovered to 1.5e-6; mean z 0.0, variance
+  1.0003.
+- 2.40 SCF products per step; 28.4 ms/step with the check.
+
+**Cost** (alternated A/B runs, 4,000 classical or 2,000 polarizable steps from
+the N1 restarts):
+
+| ms/step | classical | polarizable (tolpol 1e-8) |
+|---|---|---|
+| NVT | 6.25 | 23.75 |
+| NPT, a move every 10 steps | 6.9 (+10 %) | 25.65 (+8 %) |
+| NPT + `--barostat-check` | 7.45 (+19 %) | 27.4 (+15 %) |
+
+- The NPT cost is the trace virial every 10 steps (4.8 and 17.4 ms, §4.40),
+  plus about 0.15 ms per step for the move and the switch.
+- The check doubles it.
+- `--pcouple-every 20` halves both.
+
+### 4.40 Virial and NPT, N1: virial, pressure, dispersion tail (2026-11-28)
+N1 adds the pressure of bulk runs and the bulk C6 tail correction. NPT itself
+(the C-rescale barostat) is N2.
+- **New module `gomd/virial.py`.**
+  - `make_virial(Dj, mol, recip, pol_parts, cut_capacity)` returns `virial(x,
+    box, mu, idx_i, idx_j, mode, diag)`. That is W_aa = −dU/dε_a for a
+    diagonal box strain ε, per term (`pair`, `recip`, `pol`, `bonded`, `excl`).
+  - **U** is an fp64 energy of positions and box at fixed induced dipoles:
+    - the energy spline of the pair term;
+    - the shared explicit-k pass with its factors from the traced box;
+    - for polarizable runs, C[−μ·E0(x) − ½ μ·T(x)μ]. E0 comes from the new
+      `polarization_full` `field_exact`: the SCF field with the exact erfc/exp
+      in its real-space and 1-4 fold-in parts instead of the 16,384-knot
+      linear tables, whose derivative is a step function.
+  - At SCF convergence the variational polarization energy is stationary in
+    μ, so the dipoles' response does not enter (Hellmann–Feynman).
+  - **W is the forward-mode derivative.** `jax.jacfwd` gives the three diagonal
+    components, three tangents batched; `diag=False` gives the trace in one
+    tangent.
+  - **Modes of the strain:**
+    - `molecular`, the one the pressure and barostat use: x_i + ε(x_i − d_i),
+      with d_i the offset from the molecule's centre of mass (minimum image from
+      the molecule's first atom), so wrapped sites are handled. Molecules stay
+      rigid, so bonded, exclusion and 1-4 terms and the SHAKE constraints
+      contribute nothing; bonded and excl are skipped in this mode.
+    - `atomic`: atoms scale, lone pairs placed from them.
+    - `affine`: every site scales, lone pairs too, for comparing with the
+      textbook r ⊗ f and analytic Ewald tensors.
+  - `kinetic(v, mode)`: centre-of-mass (molecular) or atomic 2 × KE tensor.
+  - `constraint_virial`: Σ dᵢ f^c_i.
+  - `dispersion_tail(D)`: E_tail = −(2π / 3 V r_c³) Σ_{i≠j} C_ij and the
+    virial-route P_tail = 2 E_tail / V (W_tail,aa = 2 E_tail).
+  - The loader now also exports `vdw_A`, `vdw_B` (the check integrates the full
+    potential).
+- **Integrator** (`make_md_step`):
+  - `disp_tail=` adds E_tail(V) to every PE (`comps['etail']`).
+  - `virial=`, `pressure_every=N` evaluate `pressure_terms(carry)` at the end
+    of every N-th step inside the scan (`lax.cond`; zeros otherwise) and
+    return `out['press']` = {W (ncomp, 3), K (3,)}.
+  - `pressure_atomic=True` adds the atomic virial, the atomic K and the
+    constraint virial from S['f'] − the physical force.
+  - `pressure_diag=False` evaluates only the trace.
+  - Electrodes, constant potential and slab dispersion are refused, for both the
+    pressure and the tail.
+- **Driver:**
+  - `--pressure-every N` (default 0, off) adds the log column `P_atm` (the
+    mean of the samples since the last line) and `<out>_pressure.csv` (P, the
+    three axes, kinetic, each term, tail, V; atm).
+  - `--pressure-check` adds the atomic pressure.
+  - The pressure is refused with electrodes, PME, `--dipole-lr on` and
+    `--propagate mlip`.
+  - An `Initial pressure` line, and a closing `# pressure:` line with a
+    5-block standard error.
+  - `--dispersion-tail auto|on|off`: auto is on for bulk runs, off with
+    electrodes and `--reference-parity`.
+  - **The logged PE of bulk runs is now 105.0816 kcal/mol lower on
+    `md-input`** (a constant at fixed V). The initial-PE line says so.
+- **Checks** (`gomd/tests/check_virial.py`, RTX 5070, `md-input` input
+  configuration, tolpol 1e-12; `md-output/test_check_virial.txt`, all pass):
+
+  | Check | Classical | Polarizable |
+  |---|---|---|
+  | molecular virial vs central differences of the step energy (SCF re-solved, δ = 1e-8 and 3e-8, no pair crossing r_c) | 1e-8–8e-8 of the largest term | 2.5e-7–5.7e-6 (tabulated erfc); with the exact erfc (check 1b) 2e-9–1.2e-7 |
+  | fixed μ, own energy, pairs inside r_c − 0.02 Å, δ = 1e-6 | 1–5e-10 | 1–6e-10 |
+  | W_mol = W_at,pot − Σ dᵢ Fᵢ with F = −dU/dx (autodiff) | 3.9e-16 | 3.7e-16 |
+  | the same with the step's own forces | 1.1e-6 (0.012 kcal/mol) | 1.2e-6 |
+  | affine pair virial vs −Σ ff dx_a² (force spline) | 2.1e-14 | same |
+  | affine reciprocal virial vs the reference tensor (`pkg/ewald._reciprocal_space`) | 2.3e-15 | same |
+
+  - The polarizable step energy tabulates erfc. Its derivative differs from the
+    analytic one by up to 0.013 kcal/mol in W_xx (0.008 atm), which check 1b
+    separates.
+  - The step's forces differ from −dU/dx by 3.6e-7 (rms, relative). The Ewald
+    exclusion force takes the analytic derivative of erf while its energy uses
+    the A&S polynomial (self-test check 1 allows 1e-4 for it). That explains
+    the 1.1e-6 in the identity.
+  - The force spline is the exact derivative of the energy spline (2e-14).
+  - **Tail:** formula −105.081590, quadrature of A exp(−Br) − C r⁻⁶ +
+    0.5e-4 (12/B)¹² r⁻¹² beyond 12 Å −105.081584 kcal/mol. The difference is
+    the repulsive parts beyond r_c (5.6e-6). W_tail,aa −210.16318
+    (quadrature −210.16316); P_tail −139.185 atm.
+  - **Self-test check 9** (molecular virial vs differences of the classical PE;
+    reciprocal vs the reference tensor): 2.2e-10 and 2.2e-15; 17/17 pass in
+    79–89 s on the CPU.
+  - **Input configuration** (the md-input coords.inp is at 504 K): classical
+    P = +1358 atm (kinetic +274, pair +1365, recip −142, tail −139);
+    polarizable +818 (pol −540).
+- **Molecular against atomic pressure, 20 ps NVT at 296 K** (`--pressure-every
+  10 --pressure-check`, 4,000 samples each):
+  - The runs started from 10 ps of classical NVT from the 504 K input
+    (`md-output/n1_cls_eq_restart`), plus 5 ps polarizable for the polarizable
+    one (`n1_pol_eq_restart`). Outputs: `md-output/n1_{cls,pol}_20ps*`.
+
+  | Run | molecular P | atomic P | molecular − atomic |
+  |---|---|---|---|
+  | classical, dt 0.5 fs | −174.9 ± 15.1 | −177.5 ± 15.4 | +2.5 ± 1.0 |
+  | polarizable, dt 0.5 fs | −136.3 ± 62.3 | −139.4 ± 61.7 | +3.0 ± 1.0 |
+  | classical, dt 1.0 fs | −160.7 ± 15.3 | −172.1 ± 15.1 | +11.3 ± 0.5 |
+
+  (atm; standard errors from 5 block means.)
+  - The difference is the same with and without polarization, and it grows
+    as dt², by 4.5× from 0.5 to 1 fs.
+  - It is velocity Verlet's bias on the fast internal modes. A harmonic mode
+    sampled at dt has −⟨x·F⟩ = kT / (1 − (ωdt/2)²), so the atomic virial
+    overshoots the kinetic term by about (ωdt/2)² kT per mode: 0.5 % for
+    1,500 cm⁻¹ bends at 0.5 fs. For about 5,000 such modes that is about +3 atm.
+    The molecular route sees no internal motion. Extrapolated to dt → 0 the
+    difference is −0.4 ± 1.1 atm.
+  - The molecular pressure is the barostat's.
+  - The polarizable pressure falls from +100 to −300 atm over the 20 ps (it is
+    still relaxing after the switch from the classical model), hence its larger
+    error.
+  - Cost with the check: 8.6 / 33.2 ms/step (two virials every 10 steps)
+    against 6.3 / 23.4 without.
+- **Fix found by the 1 fs run.** One atomic-virial sample in 4,000 was NaN; the
+  molecular one was fine. The forward-mode derivative of the bend and torsion
+  energies is singular at a straight angle or a planar dihedral (arccos′ and
+  √′ at 0). In the atomic and affine modes the bonded virial is now Σ dᵢFᵢ from
+  the bonded forces, which is exact for intramolecular terms. The checks are
+  unchanged (identity 3e-16), and the 1 fs rerun has no NaN.
+- **Cost** (RTX 5070, runs alternated three times, `n1_ab.py`):
+  - One sample with the three diagonal components (tangents batched) costs
+    11.6 ms classical and 37.8 ms polarizable; the step is 5.9 and 22.9 ms.
+  - Sequential tangents (`lax.map`, a third of the memory) cost 13.5 and
+    50.1 ms; the trace alone 4.8 and 17.4 ms.
+  - In the scan, every 50 steps: classical 5.90 → 6.15 ms/step (trace
+    6.05), polarizable 22.85 → 23.71 (trace 23.31).
+  - The cost is per sample; there is no fixed per-step cost.
+  - An earlier sequence of single runs suggested a 17 ms/step fixed overhead
+    in polarizable runs. It was the laptop GPU's clock state (the baseline
+    itself read 23.4 and then 39.5 ms/step between runs); compare timings
+    only in alternated runs.
+  - For N2 with coupling every 10 steps, the trace adds about 8 %.
+- **Limits:**
+  - Diagonal components only (orthorhombic box).
+  - The hard cutoffs are not corrected beyond the C6 tail: real-space Coulomb
+    is screened (erfc(α r_c) ≈ 1e-4), and the induced dipole–dipole
+    interaction is cut at r_o = 12 Å without a taper on this input.
+  - `--reference-pol-forces` drops the k-space Q–μ force but not its energy
+    term in the virial.
+
+### 4.39 Virial and NPT, N0: the box in the step state (2026-11-27)
+Task 4 adds a virial and an NPT ensemble (C-rescale barostat, the user's choice;
+plan in PROJECT_STATUS OPEN item 2). EDL runs stay NVT. N0 lets the box change
+during a run, with no change to the physics.
+- **Before N0** the box was fixed when each stage was built: the k-space factors
+  (V, k = 2πn/L, the Gaussian weights), the polarization stages (`box`, and
+  `el` = box/2 for the single-shift minimum image), the classical force sum, the
+  lone-pair placement, SHAKE, drift and wrap, and the neighbor list.
+- **Now:**
+  - `make_md_step(dynamic_box=True)` keeps the box in the scan state, `S['box']`.
+    Every stage takes it as an optional argument; None means the built-in box,
+    which is the old code path.
+  - `recip_shared.make_recip`: `tables(x, box=b)` computes the factors from a
+    traced b. They travel in the tables, so energy, force and `qmu_grad` follow
+    them. The integer k set does not depend on the box.
+  - `polarization_full`: each box-dependent stage (fields, geometry, the Q–μ
+    corrections, lone-pair damping, forces) takes `cell=` and uses
+    (cell, cell/2). `compute(..., box=b)` passes it down.
+  - `compute_all_forces(..., box=b)`.
+  - Driver: `--dynamic-box` (for testing; NPT will set it). Bulk runs only: the
+    driver refuses electrodes, constant potential, slab dispersion, Poisson
+    output, the PME pass and MLIPs, whose setup bakes the box in.
+- **Checks** (RTX 5070 laptop; md-input classical NVT and polarizable NVE at
+  tolpol 1e-8, 1,000 steps; md-input3 2 V, 200 steps). The baselines were run on
+  a frozen copy of the old code.
+  - **GPU runs are not deterministic.** The fp32 `segment_sum` scatter order
+    varies, so the old code run twice already differs by 0.0007 kcal/mol in PE
+    after 1,000 steps. The new code differs from the old by 0.0015 (classical),
+    0.001 (classical, `--dynamic-box`) and 0.003–0.004 (polarizable, with and
+    without). That is chaotic growth from the same noise. The initial PE is the
+    same to the printed digit.
+  - **On the CPU, which is deterministic**, `--dynamic-box` and the fixed box
+    give the same PE, KE and TE at every printed row (classical 20 steps,
+    polarizable 10 steps).
+  - **Timing**, alternating old and new three times:
+    - classical: old 6.30 / 6.38 / 6.44, new 6.38 / 6.40 / 6.22, new with
+      `--dynamic-box` 6.34 / 6.30 / 6.32 ms/step;
+    - polarizable: 31.31 old, 31.42 new, 31.36 `--dynamic-box`;
+    - EDL: 94.1 / 92.1 old, 94.1 / 94.1 new.
+
+    So there is no measurable cost. A first single EDL run read 106 ms/step; it
+    was a GPU clock state, gone on repeat.
+  - `--dynamic-box` on md-input3 is refused with a message. The self-test
+    passes 15/15.
 
 ### 4.38 Long-range dipole–dipole term, P7-4: the 2 V branch (2026-11-25 to 11-26)
 - **Run:** `edl_lr_v2_seg001`, from the 0 V restart at t = 263 ps, term on,
@@ -2094,10 +2949,16 @@ lone-pair redistribution vs the chain rule 2e-16.
   - The science: UMA's `omol` head was trained on non-periodic molecules.
     Compare with `omc` before using it on a periodic condensed phase, and
     treat UMA-vs-PFF differences as model differences, not errors.
-- **NPT is refused.** The reference NPT is driven by a wrong pressure (pair
-  virial set equal to the pair energy; no bonded, SHAKE or lone-pair virial;
-  the Ewald virial tensor is never reset), so there is no valid NPT to port.
-  GOMD needs its own virial first.
+- **NPT is GOMD's own, bulk and isotropic only.** The reference NPT is driven
+  by a wrong pressure (pair virial set equal to the pair energy; no bonded,
+  SHAKE or lone-pair virial; the Ewald virial tensor is never reset), so it was
+  not ported. GOMD's C-rescale barostat (§4.41) uses its own molecular pressure
+  (§4.40).
+  - Not available: NPT with the long-range dipole term (`--dipole-lr on`), a
+    different pressure per axis or a surface tension, and NPT with electrodes
+    (EDL runs stay NVT by design). Semi-isotropic and anisotropic coupling of
+    a liquid lets its box shape drift (§4.42).
+  - A barostat move drawn at a run's last step is dropped at the restart.
 - **Deliberate departures from the reference** (restore with
   `--reference-parity`, which also switches to the Jacobi SCF with a cold
   start and the explicit-k sum):
@@ -2126,10 +2987,12 @@ lone-pair redistribution vs the chain rule 2e-16.
   trajectories not bit-identical step to step (2e-3 kcal/mol in KE after 10
   steps at tight tolerances).
 - **RESPA** (Large Steps > 1) is not ported; the driver warns and uses dt.
-- **Explicit-k Ewald is the bulk default** because it bit-matches the
-  reference. Smooth PME exists since 2026-11-18 (§4.25), is validated against
-  a converged explicit-k sum (self-test 8b), and is the default with
-  electrodes.
+- **Smooth PME is the default, bulk included, since 2026-11-29** (§4.47). The
+  explicit-k sum (`--kspace explicit`, and with `--reference-parity`)
+  bit-matches the reference. PME exists since 2026-11-18 (§4.25) and is
+  validated against a converged explicit-k sum (self-test 8b). The input's 7/7/7 is truncated: E_recip −8.1 and E_pol +11.1
+  kcal/mol, total-force error 0.015 rms / 0.14 max kcal/mol/Å on `md-input`;
+  PME 1.0 Å / order 6 is about 1,000 times closer and faster in bulk (§4.46).
 - **Hard μ-μ cutoff in this input.** rtaper 14.5 > rcut 12, so the
   dipole–dipole terms stop abruptly at 12 Å, in the reference too.
   - Each pair crossing the cutoff makes E_pol jump by ~1e-4 kcal/mol.
@@ -2207,8 +3070,15 @@ same in every row (2026-11-17):
 | + induced-force erfc/exp from the reference tables | **21.6** |
 | classical force field, same run settings | **6.6** |
 
-With PME instead of explicit k-space the bulk step is about even (22.5–24.4
-vs 21.7 ms/step); explicit k stays the bulk default.
+On 2026-11-29 (NVT, alternated, a slower clock state than on 11-17): command buffers 22.9,
+then the strided pair order and fp32 polarization pair kernels with fp64 sums 15.5–16.8
+ms/step; classical 5.5 → 5.1 (§4.44, §4.45).
+
+With PME instead of explicit k-space the bulk step was about even on 11-18
+(22.5–24.4 vs 21.7 ms/step). Re-timed on 11-29 after the fp32 pair kernels,
+PME 1.0 Å / order 6 is faster (classical 3.6 vs 5.1, polarizable 13.2 vs 14.9
+ms/step) and about 1,000 times more accurate than kmax 7/7/7 (§4.46), and it
+is the bulk default since then (§4.47).
 
 **Electrode slab `md-input3`** (17,544 sites, 205 Å slab, PME 1 Å / order 6,
 NVE, 200 fs, 2026-11-18/19):
@@ -2342,14 +3212,17 @@ ls pkg/*.py | wc -l                             # 20
 
 Expected setup time, from the recorded `.console` files: `md-input` about
 25 s on the laptop and about 100 s on Colab; `md-input3` 100–120 s on the
-laptop and 400–450 s on an L4. Then `Initial classical PE: 3414.451`, or for
-`--polarizable --tolpol 1e-8` with the current defaults (PCG, predicted
-start, lone-pair damping on) `Initial polarizable PE: -3630.531`
-(`md-output/p6_lpdamp_bulk_nve.out`). Without lone-pair damping it is
-−3630.610 (`bulk_nve_kspace_explicit.out`); the fully converged value at
-tolpol 1e-10 is −3630.603 (§5). The older −3611.536 at tolpol 1e-4 predates
-lone-pair damping and has not been rerun. The last digit varies by ~5e-4 with the fp32
-summation order. Then one log line per `--print-every` steps.
+laptop and 400–450 s on an L4. Then, with the current defaults (smooth PME,
+bulk dispersion tail, PCG with a predicted start, lone-pair damping on;
+`md-output/pd_*.out`, 2026-11-29), `Initial classical PE: 3314.521` (includes
+E_tail −105.082), or for `--polarizable --tolpol 1e-8` `Initial polarizable
+PE: -3735.051`. With `--kspace explicit` they are 3309.370 and −3735.612; with
+`--reference-parity` the classical value is the reference's 3414.451. Before the
+tail correction (§4.40) and PME (§4.47) the polarizable value was −3630.531
+(`md-output/p6_lpdamp_bulk_nve.out`), −3630.610 without lone-pair damping; the
+fully converged value at tolpol 1e-10 then was −3630.603 (§5). The last digit
+varies by ~5e-4 with the fp32 summation order. Then one log line per
+`--print-every` steps.
 
 Environment variable for the reference setup: `GOMD_GPU_PAIR=0` disables the
 GPU pair builder used during setup (default on); `GOMD_GPU_PAIR_VERIFY=1`
@@ -2379,7 +3252,8 @@ cross-checks it against the CPU path.
     production, 1 V, more 2 V) and where they run. The 2 V branch had not
     levelled off at 493 ps, and the 1.2 V drop across its bulk is
     unexplained (§4.38);
-  - a virial, then NPT;
+  - NPT: done for bulk runs (§4.39–4.42), with semi-isotropic and anisotropic
+    coupling and PME (N3). The MTK barostat or surface tension only if asked;
   - UMA `omol` vs `omc`.
 - Roadmap:
   - step 2: constant-potential EDL (engine side done, above; production

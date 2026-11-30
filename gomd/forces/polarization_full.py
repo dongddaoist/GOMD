@@ -31,13 +31,14 @@ import jax.numpy as jnp
 from functools import partial
 
 from .pol_field import (build_ewald_tables, _min_image_ref, _field_pairs_tab,
-                        _field_correction, _recip_field)
+                        _field_pairs_exact, _field_correction, _recip_field)
 from .polarization import (solve_scf, solve_scf_pcg, town_product, pol_energy,
                            pol_forces, COULOMB_CONST)
 from .pol_corrections import qmu_exclusion_correction, qmu_14_correction
 from .recip_shared import make_recip
 
 SOLVERS = ('jacobi', 'pcg')
+PRECISIONS = ('fp64', 'mixed')
 
 
 A_THOLE = 0.20          # the reference's a_thole (params.h)
@@ -101,8 +102,29 @@ def _pair_force(mu, i, j, d, B2, B3, nat):
 
 def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
                             recip_qmu_force=True, solver='jacobi', recip=None,
-                            lp_damping=False, lp_damping_a=A_THOLE, dipole_lr=False):
+                            lp_damping=False, lp_damping_a=A_THOLE, dipole_lr=False,
+                            precision='fp64'):
     """The polarizable term as separate (un-jit'd) stages; see the module doc.
+
+    precision (speed-ups 3 and 4, 2026-11-29): 'fp64' is the reference path
+        (validated against the reference package term by term). 'mixed' does the
+        per-pair work of the main pair list in fp32 and the sums in fp64:
+          * geometry computes x_j - x_i in fp64, then everything per pair in
+            fp32: the SCF factors, the real-space charge-field factor
+            (exact fp32 erfc/exp instead of the 16,384-knot tables) and the
+            induced-force coefficients A, B, C, D (below), stored once per step;
+          * the real-space field, every T.mu product and the induced-force pass
+            read those fp32 factors and fp32 copies of the dipoles, and
+            scatter-add into fp64 per-site arrays;
+          * the dipoles, the PCG vectors and dot products, the energy and every
+            other part (k-space, exclusion and 1-4 corrections, lone-pair
+            damping, the long-range dipole term's k-space) stay fp64.
+        The induced-force pass then needs no table lookups or Thole factors:
+        with p_i = mu_i.d, p_j = mu_j.d, m = mu_i.mu_j, d = x_j - x_i,
+            f = [A p_i p_j + B m + C (q_i p_j - q_j p_i)] d
+                - (e6 q_i + D p_i) mu_j + (e6 q_j - D p_j) mu_i      on i (-f on j),
+        e6 the real-space field factor, D = 3 tau lamda5 / r^5 (the SCF factor).
+        Relative to fp64 on md-input: field, T.mu and forces 3e-7 rms, 3e-6 max.
 
     dipole_lr (P7, 2026-11-24): add the long-range dipole-dipole term of the
         full-Ewald model, keeping the APPLE&P short range (doc 4.33):
@@ -171,6 +193,9 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
     """
     if solver not in SOLVERS:
         raise ValueError(f"solver must be one of {SOLVERS}, got {solver!r}")
+    if precision not in PRECISIONS:
+        raise ValueError(f"precision must be one of {PRECISIONS}, got {precision!r}")
+    mixed = precision == 'mixed'
     pd = D['pol_data']
     nat = D['nat']
     box = jnp.asarray(D['box'])
@@ -198,6 +223,10 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
     if recip is None:
         recip = make_recip(D['box'], D['q'], kx, ky, kz, alpha)
     tables = recip['tables']
+    f32 = jnp.float32
+    q32 = q.astype(f32)
+    c1_32 = c1.astype(f32)
+    twoalphapi = float(2.0 * alpha / np.sqrt(np.pi))
 
     # ---------------- 0. long-range dipole-dipole setup (dipole_lr, P7) ----------------
     if dipole_lr:
@@ -219,23 +248,50 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
     else:
         n_lr_excl = 0
 
+    # cell (task 4, N0): an optional traced box; every box-dependent stage takes it
+    # and uses (cell, cell / 2) for its single-shift minimum image. None: the box
+    # built in here, exactly as before.
+    def _be(cell):
+        if cell is None:
+            return box, el
+        cell = jnp.asarray(cell)
+        return cell, 0.5 * cell
+
+    def _tab(x, cell):
+        return tables(x) if cell is None else tables(x, box=cell)
+
     # ---------------- 1. charge field (pairs passed as arguments) ----------------
-    def field_real(x, idx_i, idx_j):
-        return _field_pairs_tab(x, q, idx_i, idx_j, box, el, alpha, rcut2,
+    def field_real(x, idx_i, idx_j, cell=None, G=None):
+        """Real-space charge field of the main pair list. mixed: from the fp32
+        factor e6 of G (geometry; built here if not given)."""
+        if mixed:
+            if G is None:
+                G = geometry(x, idx_i, idx_j, cell)
+            d = G['d']; e6 = G['e6']
+            v = idx_i != idx_j                      # padded (0,0) slots: dropped
+            ia = jnp.where(v, idx_i, nat); ib = jnp.where(v, idx_j, nat)
+            E = jnp.zeros((nat, 3), jnp.float64)
+            E = E.at[ia].add((-(e6 * q32[idx_j])[:, None] * d).astype(jnp.float64), mode='drop')
+            return E.at[ib].add(((e6 * q32[idx_i])[:, None] * d).astype(jnp.float64), mode='drop')
+        b_, e_ = _be(cell)
+        return _field_pairs_tab(x, q, idx_i, idx_j, b_, e_, alpha, rcut2,
                                 erfc_tab, exp_tab, dx_inv, 1.0, True, nat)
 
-    def field_real14(x):
-        return _field_pairs_tab(x, q, l14_i, l14_j, box, el, alpha, rcut2,
+    def field_real14(x, cell=None):
+        b_, e_ = _be(cell)
+        return _field_pairs_tab(x, q, l14_i, l14_j, b_, e_, alpha, rcut2,
                                 erfc_tab, exp_tab, dx_inv, -redQ, False, nat)
 
-    def field_recip(x, rt=None):
-        return (tables(x) if rt is None else rt)['field']
+    def field_recip(x, rt=None, cell=None):
+        return (_tab(x, cell) if rt is None else rt)['field']
 
-    def field_excl(x):
-        return _field_correction(x, q, ex_i, ex_j, box, el, alpha, 1.0, True, nat)
+    def field_excl(x, cell=None):
+        b_, e_ = _be(cell)
+        return _field_correction(x, q, ex_i, ex_j, b_, e_, alpha, 1.0, True, nat)
 
-    def field_corr14(x):
-        return _field_correction(x, q, l14_i, l14_j, box, el, alpha, redQ, False, nat)
+    def field_corr14(x, cell=None):
+        b_, e_ = _be(cell)
+        return _field_correction(x, q, l14_i, l14_j, b_, e_, alpha, redQ, False, nat)
 
     # ---------------- 1b. lone-pair field damping (lp_damping) ----------------
     if lp_damping:
@@ -264,11 +320,12 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
         b = jnp.full((lp_capacity,), nat, jnp.int32).at[dest].set(idx_j.astype(jnp.int32), mode='drop')
         return a, b, jnp.sum(m, dtype=jnp.int64)
 
-    def _lp_corr(x, a, b, w):
+    def _lp_corr(x, a, b, w, cell=None):
         """Field correction (nat,3) at the polarizable sites of pairs (a, b):
         -(bare field of the lone-pair charge) * exp(-c r^3), c = a_thole/alpha."""
+        b_, e_ = _be(cell)
         xa = x.at[a].get(mode='fill', fill_value=0.0); xb = x.at[b].get(mode='fill', fill_value=0.0)
-        d = _min_image_ref(xb - xa, box, el)                     # same image as the field
+        d = _min_image_ref(xb - xa, b_, e_)                      # same image as the field
         z = jnp.sum(d * d, axis=1)
         ok = (a < nat) & (b < nat) & (z <= rlp2) & (z > 1e-10)
         zc = jnp.where(ok, z, 1.0); r = jnp.sqrt(zc); r3 = r * zc
@@ -283,32 +340,50 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
         E = jnp.zeros((nat, 3), x.dtype).at[ia].add(ea[:, None] * d, mode='drop')
         return E.at[ib].add(-eb[:, None] * d, mode='drop')
 
-    def field_lp(x, idx_i, idx_j):
+    def field_lp(x, idx_i, idx_j, cell=None):
         a, b, _ = lp_pairs(idx_i, idx_j)
-        E = _lp_corr(x, a, b, 1.0)
+        E = _lp_corr(x, a, b, 1.0, cell)
         if has14:
-            E = E + _lp_corr(x, l14a, l14b, -redQ)
+            E = E + _lp_corr(x, l14a, l14b, -redQ, cell)
         return E
 
     def lp_count(idx_i, idx_j):
         return lp_pairs(idx_i, idx_j)[2] if lp_damping else jnp.zeros((), jnp.int64)
 
-    def build_field(x, idx_i, idx_j, rt=None):
-        E = field_real(x, idx_i, idx_j)
+    def build_field(x, idx_i, idx_j, rt=None, cell=None, G=None):
+        """G: this step's geometry (used by the mixed path; ignored by fp64)."""
+        E = field_real(x, idx_i, idx_j, cell, G)
         if has14:
-            E = E + field_real14(x)
-        E = E + field_recip(x, rt)
-        E = E + field_excl(x)
+            E = E + field_real14(x, cell)
+        E = E + field_recip(x, rt, cell)
+        E = E + field_excl(x, cell)
         if has14:
-            E = E + field_corr14(x)
+            E = E + field_corr14(x, cell)
         if lp_damping:
-            E = E + field_lp(x, idx_i, idx_j)
+            E = E + field_lp(x, idx_i, idx_j, cell)
+        return E
+
+    def build_field_exact(x, idx_i, idx_j, rt=None, cell=None):
+        """build_field with the exact erfc/exp in the real-space and 1-4 fold-in parts
+        instead of the tables (task 4, N1: the virial differentiates it; see
+        pol_field._field_pairs_exact). The other parts are analytic already."""
+        b_, e_ = _be(cell)
+        E = _field_pairs_exact(x, q, idx_i, idx_j, b_, e_, alpha, rcut2, 1.0, True, nat)
+        if has14:
+            E = E + _field_pairs_exact(x, q, l14_i, l14_j, b_, e_, alpha, rcut2, -redQ, False, nat)
+        E = E + field_recip(x, rt, cell)
+        E = E + field_excl(x, cell)
+        if has14:
+            E = E + field_corr14(x, cell)
+        if lp_damping:
+            E = E + field_lp(x, idx_i, idx_j, cell)
         return E
 
     # ---------------- 2. pair geometry + Thole factors ----------------
-    def geometry(x, idx_i, idx_j):
+    def geometry64(x, idx_i, idx_j, cell=None):
+        b_, e_ = _be(cell)
         # single-shift min image, rcut + padding mask
-        d = _min_image_ref(x[idx_j] - x[idx_i], box, el)
+        d = _min_image_ref(x[idx_j] - x[idx_i], b_, e_)
         rx, ry, rz = d[:, 0], d[:, 1], d[:, 2]
         z = rx*rx + ry*ry + rz*rz
         good = (z <= rcut2) & (z > 1e-10) & (idx_i != idx_j)
@@ -357,16 +432,78 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
         G = {'rx': rx, 'ry': ry, 'rz': rz, 'r': r, 'rinv': rinv, 'good': good,
              'c1ij': c1ij, 'expc1r3': expc1r3, 'tau': tau, 'dtau': dtau,
              'tfact': tfact, 'three_zf_l5': three_zf_l5}
+        return _geometry_lr(G, x, cell)
+
+    def geometry_mixed(x, idx_i, idx_j, cell=None):
+        """fp32 per-pair factors (precision='mixed'): from the fp64 minimum-image
+        difference, the SCF factors, the field factor e6 and the induced-force
+        coefficients fA..fD (make_polarization_parts doc), all zero on masked pairs.
+        Also rx, ry, rz, r, tau, dtau, good for the long-range dipole term."""
+        b_, e_ = _be(cell)
+        d = _min_image_ref(x[idx_j] - x[idx_i], b_, e_).astype(f32)
+        z = jnp.sum(d * d, axis=1)
+        good = (z <= f32(rcut2)) & (z > f32(1e-10)) & (idx_i != idx_j)
+        zc = jnp.where(good, z, f32(1.0))
+        r = jnp.sqrt(zc)
+        rinv = 1.0 / r
+        zinv = rinv * rinv
+        r3inv = zinv * rinv
+        r5inv = r3inv * zinv
+        ti = atomtype[idx_i]; tj = atomtype[idx_j]
+        both = (ti < ncharge) & (tj < ncharge)
+        c1ij = jnp.where(both, c1_32[jnp.minimum(ti, ncharge - 1), jnp.minimum(tj, ncharge - 1)],
+                         f32(c1_big))
+        c1r3 = c1ij * (zc * r)
+        ex3 = jnp.where(both, jnp.exp(-c1r3), f32(0.0))
+        l3 = 1.0 - ex3
+        l5 = 1.0 - ex3 * (1.0 + c1r3)
+        dl3 = 3.0 * c1ij * zc * ex3                   # d lamda3 / dr
+        dl5 = dl3 * c1r3                              # d lamda5 / dr
+        if taper_on:
+            w = r - rtaper
+            mid = (r > rtaper) & (r < ro)
+            tau = jnp.where(r <= rtaper, f32(1.0),
+                            jnp.where(r >= ro, f32(0.0),
+                                      1.0 + w * w * (w / 3.0 + 0.5 * (rtaper - ro)) / tauden))
+            dtau = jnp.where(mid, w * (r - ro) / tauden, f32(0.0))
+        else:
+            tau = jnp.ones_like(r)
+            dtau = jnp.zeros_like(r)
+        tfact = arf - r3inv * tau * l3
+        fD = 3.0 * r5inv * tau * l5                   # = three_zf_l5 of the fp64 path
+        fA = 15.0 * r5inv * zinv * tau * l5 - 3.0 * r5inv * rinv * (dtau * l5 + tau * dl5)
+        fB = -3.0 * r5inv * tau * l3 + r3inv * rinv * (dtau * l3 + tau * dl3)
+        ar = f32(alpha) * r
+        ee1 = jax.scipy.special.erfc(ar) * r3inv
+        ee2 = zinv * f32(twoalphapi) * jnp.exp(-ar * ar)
+        fC = zinv * (3.0 * ee1 + ee2 * (3.0 + 2.0 * ar * ar))
+        e6 = ee1 + ee2                                # real-space field factor
+        three_zf_l5 = fD
         if dipole_lr:
+            B1e, B2e, _ = _erf_kernels(r, beta_d)
+            tfact = tfact + tau * B1e
+            three_zf_l5 = three_zf_l5 - tau * B2e
+        m = lambda a: jnp.where(good, a, 0.0).astype(f32)
+        G = {'d': d, 'good': good, 'tfact': m(tfact), 'three_zf_l5': m(three_zf_l5),
+             'fA': m(fA), 'fB': m(fB), 'fC': m(fC), 'fD': m(fD), 'e6': m(e6),
+             'rx': d[:, 0], 'ry': d[:, 1], 'rz': d[:, 2], 'r': r, 'tau': tau, 'dtau': dtau}
+        return _geometry_lr(G, x, cell)
+
+    def _geometry_lr(G, x, cell):
+        """The long-range dipole term's per-step extras (dipole_lr), both precisions."""
+        if dipole_lr:
+            b_, e_ = _be(cell)
             G['st_pol'] = recip['stencil'](x[pol_idx])            # once per step, outside the PCG
             if n_lr_excl:
-                de = _min_image_ref(x[lx_j] - x[lx_i], box, el)
+                de = _min_image_ref(x[lx_j] - x[lx_i], b_, e_)
                 ze = jnp.sum(de * de, axis=1)
                 oke = (ze <= rcut2) & (ze > 1e-10)
                 Bx1, Bx2, Bx3 = _erf_kernels(jnp.sqrt(jnp.where(oke, ze, 1.0)), beta_d)
                 G.update(ex_d=de, ex_B1=jnp.where(oke, Bx1, 0.0), ex_B2=jnp.where(oke, Bx2, 0.0),
                          ex_B3=jnp.where(oke, Bx3, 0.0))
         return G
+
+    geometry = geometry_mixed if mixed else geometry64
 
     # ---------------- 2b. long-range dipole field T_LR.mu (dipole_lr) ----------------
     def lr_field(p, G):
@@ -384,7 +521,21 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
         return E
 
     # ---------------- 3. SCF ----------------
+    def town_mixed(mu, G, idx_i, idx_j):
+        """T.mu from G's fp32 factors and fp32 dipoles, summed into fp64."""
+        m = mu.astype(f32)
+        mi = m[idx_i]; mj = m[idx_j]; d = G['d']
+        D_ = G['three_zf_l5']; t_ = G['tfact']
+        ca = (D_ * jnp.sum(mj * d, axis=1))[:, None] * d + t_[:, None] * mj     # at i from mu_j
+        cb = (D_ * jnp.sum(mi * d, axis=1))[:, None] * d + t_[:, None] * mi     # at j from mu_i
+        v = idx_i != idx_j
+        t = jnp.zeros((nat, 3), jnp.float64)
+        t = t.at[jnp.where(v, idx_i, nat)].add(ca.astype(jnp.float64), mode='drop')
+        return t.at[jnp.where(v, idx_j, nat)].add(cb.astype(jnp.float64), mode='drop')
+
     def town(mu, G, idx_i, idx_j):
+        if mixed:
+            return town_mixed(mu, G, idx_i, idx_j)
         return town_product(mu, idx_i, idx_j, G['rx'], G['ry'], G['rz'],
                             G['tfact'], G['three_zf_l5'], nat)
 
@@ -395,17 +546,17 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
                 extra_op = lambda p: lr_field(p, G)
             else:
                 extra_op = lambda p: lr_field(p, G) + user_op(p)
+        tf = (lambda p: town_mixed(p, G, idx_i, idx_j)) if mixed else None
+        fa = (None,) * 5 if mixed else (G['rx'], G['ry'], G['rz'], G['tfact'], G['three_zf_l5'])
         if solver == 'pcg':
-            return solve_scf_pcg(E, alpha_atom, idx_i, idx_j, G['rx'], G['ry'], G['rz'],
-                                 G['tfact'], G['three_zf_l5'], mu_init,
+            return solve_scf_pcg(E, alpha_atom, idx_i, idx_j, *fa, mu_init,
                                  arf, tolpol, nat, scf_max_iter, scf_min_iter,
-                                 extra_op=extra_op)
+                                 extra_op=extra_op, town_fn=tf)
         if extra_op is not None:
             raise ValueError('the coupled constant-potential solve needs the pcg solver')
         mu0 = jnp.zeros((nat, 3)) if mu_init is None else mu_init
-        mu, niter = solve_scf(E, alpha_atom, idx_i, idx_j, G['rx'], G['ry'], G['rz'],
-                              G['tfact'], G['three_zf_l5'], mu0,
-                              arf, tolpol, nat, scf_max_iter, scf_min_iter)
+        mu, niter = solve_scf(E, alpha_atom, idx_i, idx_j, *fa, mu0,
+                              arf, tolpol, nat, scf_max_iter, scf_min_iter, town_fn=tf)
         return mu, niter, None
 
     # ---------------- 4. energy ----------------
@@ -416,7 +567,26 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
         return e
 
     # ---------------- 5. forces: main (phase 5) + corrections (6, 7, 8) ----------------
+    def force_main_mixed(mu, G, idx_i, idx_j):
+        """The main pair term from G's fp32 coefficients (make_polarization_parts
+        doc), summed into fp64; unscaled, as pol_forces."""
+        m = mu.astype(f32)
+        mi = m[idx_i]; mj = m[idx_j]; d = G['d']
+        qi = q32[idx_i]; qj = q32[idx_j]
+        pir = jnp.sum(mi * d, axis=1); pjr = jnp.sum(mj * d, axis=1); mm = jnp.sum(mi * mj, axis=1)
+        e6 = G['e6']; fD = G['fD']
+        f1 = G['fA'] * pir * pjr + G['fB'] * mm + G['fC'] * (qi * pjr - qj * pir)
+        f2 = -(e6 * qi + fD * pir)
+        f3 = e6 * qj - fD * pjr
+        ff = (f1[:, None] * d + f2[:, None] * mj + f3[:, None] * mi).astype(jnp.float64)
+        v = idx_i != idx_j
+        f = jnp.zeros((nat, 3), jnp.float64)
+        f = f.at[jnp.where(v, idx_i, nat)].add(ff, mode='drop')
+        return f.at[jnp.where(v, idx_j, nat)].add(-ff, mode='drop')
+
     def force_main(x, mu, G, idx_i, idx_j):
+        if mixed:
+            return force_main_mixed(mu, G, idx_i, idx_j)
         # pol_forces runs over ALL supplied pairs; the neighbor list carries
         # rcut+skin pairs, but the reference polarization force is rcut-only.
         # Zero every per-pair input on masked (skin/padded) pairs so phase 5
@@ -436,27 +606,29 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
                               erfc_tab=erfc_tab, exp_tab=exp_tab, dx_inv=dx_inv)
         return f5
 
-    def force_excl(x, mu):
-        return qmu_exclusion_correction(mu, q, ex_i, ex_j, x, box, el, alpha, nat)
+    def force_excl(x, mu, cell=None):
+        b_, e_ = _be(cell)
+        return qmu_exclusion_correction(mu, q, ex_i, ex_j, x, b_, e_, alpha, nat)
 
-    def force_c14(x, mu):
-        return qmu_14_correction(mu, q, l14_i, l14_j, x, box, el, alpha, redQ, nat)
+    def force_c14(x, mu, cell=None):
+        b_, e_ = _be(cell)
+        return qmu_14_correction(mu, q, l14_i, l14_j, x, b_, e_, alpha, redQ, nat)
 
-    def force_recip_qmu(x, mu, rt=None):
+    def force_recip_qmu(x, mu, rt=None, cell=None):
         # closed form on the shared k-space tables; equals jax.grad of
         # sum(mu . _recip_field) at fixed mu to 1.4e-15 (tests/bench_recip.py)
-        return recip['qmu_grad'](tables(x) if rt is None else rt, mu)
+        return recip['qmu_grad'](_tab(x, cell) if rt is None else rt, mu)
 
-    def force_lp(x, mu, idx_i, idx_j):
+    def force_lp(x, mu, idx_i, idx_j, cell=None):
         """d/dx sum mu . (lone-pair field correction) at fixed mu (unscaled, as the
         other parts): the exact gradient of the damping term."""
         a, b, _ = lp_pairs(idx_i, idx_j)
         mu = jax.lax.stop_gradient(mu)
 
         def s(y):
-            E = _lp_corr(y, a, b, 1.0)
+            E = _lp_corr(y, a, b, 1.0, cell)
             if has14:
-                E = E + _lp_corr(y, l14a, l14b, -redQ)
+                E = E + _lp_corr(y, l14a, l14b, -redQ, cell)
             return jnp.sum(mu * E)
         return jax.grad(s)(x)
 
@@ -490,33 +662,37 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
             return 0.5 * jnp.sum(Q * recip['potential_grid_dip'](Q))
         return f - jax.grad(uk)(x)
 
-    def forces(x, mu, G, idx_i, idx_j, rt=None):
-        f_pol = force_main(x, mu, G, idx_i, idx_j) + force_excl(x, mu)
+    def forces(x, mu, G, idx_i, idx_j, rt=None, cell=None):
+        f_pol = force_main(x, mu, G, idx_i, idx_j) + force_excl(x, mu, cell)
         if has14:
-            f_pol = f_pol + force_c14(x, mu)
+            f_pol = f_pol + force_c14(x, mu, cell)
         if recip_qmu_force:
-            f_pol = f_pol + force_recip_qmu(x, mu, rt)
+            f_pol = f_pol + force_recip_qmu(x, mu, rt, cell)
         if lp_damping:
-            f_pol = f_pol + force_lp(x, mu, idx_i, idx_j)
+            f_pol = f_pol + force_lp(x, mu, idx_i, idx_j, cell)
         if dipole_lr:
+            if cell is not None:
+                raise ValueError('a traced box with the long-range dipole term (PME) is not supported')
             f_pol = f_pol + force_lr(x, mu, G, idx_i, idx_j)
         return COULOMB_CONST * f_pol
 
     # ---------------- all together ----------------
-    def compute(x, idx_i, idx_j, mu_init=None, rt=None):
+    def compute(x, idx_i, idx_j, mu_init=None, rt=None, box=None):
+        """box: optional traced box (task 4); None = the box built in."""
         # gomd_* named scopes label the stages in profiler traces (no run-time cost)
+        cell = box
         if rt is None:
             with jax.named_scope('gomd_kspace'):
-                rt = tables(x)
+                rt = _tab(x, cell)
         with jax.named_scope('gomd_pol_geometry'):
-            G = geometry(x, idx_i, idx_j)
+            G = geometry(x, idx_i, idx_j, cell)
         with jax.named_scope('gomd_pol_field'):
-            E = build_field(x, idx_i, idx_j, rt)
+            E = build_field(x, idx_i, idx_j, rt, cell, G)
         with jax.named_scope('gomd_pol_scf'):
             mu, niter, r = scf(E, G, idx_i, idx_j, mu_init)
             E_pol = energy(E, mu, r)
         with jax.named_scope('gomd_pol_forces'):
-            f_pol = forces(x, mu, G, idx_i, idx_j, rt)
+            f_pol = forces(x, mu, G, idx_i, idx_j, rt, cell)
         stats = {'niter': jnp.asarray(niter).astype(jnp.int32)}
         if lp_damping:
             stats['nlp'] = lp_count(idx_i, idx_j)
@@ -536,11 +712,12 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
         'dipole_beta': (beta_d if dipole_lr else None),
         'lr_field': (lr_field if dipole_lr else None),   # (p, G) -> T_LR p minus listed pairs' erf
         'geometry': geometry, 'field': build_field,
+        'field_exact': build_field_exact,       # (x, idx_i, idx_j, rt=None, cell=None): for the virial
         'field_parts': field_parts,
         'town': town, 'scf': scf, 'energy': energy, 'forces': forces,
         'force_parts': force_parts,
         'compute': compute,
-        'has14': has14, 'solver': solver, 'tolpol': tolpol,
+        'has14': has14, 'solver': solver, 'tolpol': tolpol, 'precision': precision,
         'alpha_atom': alpha_atom, 'arf': arf, 'nat': nat, 'recip': recip,
         'lp_damping': bool(lp_damping), 'lp_count': lp_count, 'lp_capacity': lp_capacity,
     }
@@ -548,12 +725,13 @@ def make_polarization_parts(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
 
 def make_polarization_fn(D, kx, ky, kz, scf_max_iter=50, scf_min_iter=0,
                          recip_qmu_force=True, solver='jacobi', recip=None, lp_damping=False,
-                         lp_damping_a=A_THOLE, dipole_lr=False):
+                         lp_damping_a=A_THOLE, dipole_lr=False, precision='fp64'):
     """jit'd compute_polarization(x, idx_i, idx_j, mu_init=None, rt=None)
     -> (E_pol, f_pol, mu, {'niter'[, 'nlp']}). Arguments: see make_polarization_parts."""
     parts = make_polarization_parts(D, kx, ky, kz, scf_max_iter=scf_max_iter,
                                     scf_min_iter=scf_min_iter,
                                     recip_qmu_force=recip_qmu_force, solver=solver,
                                     recip=recip, lp_damping=lp_damping,
-                                    lp_damping_a=lp_damping_a, dipole_lr=dipole_lr)
+                                    lp_damping_a=lp_damping_a, dipole_lr=dipole_lr,
+                                    precision=precision)
     return jax.jit(parts['compute'])
